@@ -202,3 +202,13 @@ dialog.alarm::backdrop{background:rgba(60,0,0,.55)}
 a.chip{text-decoration:none}
 .bad-text{color:var(--bad)}
 .stack.tight{gap:6px}
+
+/* ---- friendly editors (wizard, rule builder, pick lists) ---- */
+.checkgrid { display: flex; flex-wrap: wrap; gap: .35rem 1.1rem; padding: .35rem 0; }
+.checkgrid label.check { margin: 0; white-space: nowrap; }
+.condrow { align-items: center; }
+.condrow .cword { min-width: 2.6em; text-align: right; }
+.condrow select, .condrow input { max-width: 16rem; }
+#rule-sentence { font-style: italic; border-left: 3px solid var(--accent); padding-left: .6rem; }
+details.panel > summary { cursor: pointer; font-weight: 600; padding: .2rem 0; }
+details.panel > .grid2 { margin-top: .8rem; }

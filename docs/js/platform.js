@@ -18,18 +18,22 @@ export async function platformView() {
   const zone = h("select", { id: "pa-tz" }, zones.map((z) => h("option", { value: z }, z.replace(/_/g, " ")))); zone.value = "America/Los_Angeles";
   const doms = h("input", { id: "pa-doms", placeholder: "e.g. vcfd.org (blank = any)" });
   const admin = h("input", { id: "pa-admin", type: "email", placeholder: "their first agency admin" });
+  const pack = h("select", { id: "pa-pack" }, [["basic", "Basic — one General Alert type"],
+    ["career", "Career / combination department — incidents, callback, apparatus, announcements"],
+    ["volunteer", "Volunteer department — callouts, duty crew, training, meetings"],
+    ["none", "Empty — they build everything themselves"]].map(([v, l]) => h("option", { value: v }, l)));
   const create = h("button", { class: "btn primary" }, "Create agency");
   show(h("div", { class: "stack" }, h("h1", {}, "Agencies"),
     h("p", { class: "muted" }, "Each agency has its own alert types, templates, recipients, users and history. You see agency names and member counts here, not their content."),
     h("form", { class: "panel stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
       const r = await invoke({ action: "create_agency", name: name.value, slug: slug.value, time_zone: zone.value, allowed_domains: doms.value,
-        admin_email: admin.value.trim() || null, starter: $("pa-starter").checked });
+        admin_email: admin.value.trim() || null, starter: pack.value });
       if (r.error) throw new Error(r.error);
       flash("Agency created." + (r.invite ? " " + r.invite.message : "")); platformView();
     }, create); } }, h("h2", {}, "New agency"),
       h("div", { class: "grid2" }, field("Name", name), field("Short name (used in links; can't change later)", slug), field("Time zone", zone),
         field("Allowed email domains", doms), field("First admin's email (gets an invite)", admin),
-        checkbox("pa-starter", "Start with a General Alert type, template and group", true)), h("div", {}, create)),
+        field("Start them with", pack, true, "A starter pack is a set of generic alert types, templates, groups and rules they rename and adjust. More can be loaded later under Admin \u203a Alert types.")), h("div", {}, create)),
     h("section", { class: "panel tablebox" }, h("table", {}, h("thead", {}, h("tr", {}, ["Agency", "Short name", "Admins", "People", "MFA", "Created", ""].map((x) => h("th", {}, x)))),
       h("tbody", {}, agencies.map((a) => h("tr", {}, h("td", {}, h("b", {}, a.name), a.active ? null : h("span", { class: "tag bad" }, " off")),
         h("td", { class: "mono" }, a.slug), h("td", { class: "mono" }, count(a.id, "admin")), h("td", { class: "mono" }, count(a.id)),

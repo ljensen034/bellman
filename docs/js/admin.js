@@ -8,15 +8,26 @@ import { testAlarm } from "./alarm.js";
 const TABS = [["", "Overview"], ["agency", "Agency"], ["delivery", "Delivery"], ["types", "Alert types"], ["rules", "Routing rules"],
   ["groups", "Recipient groups"], ["templates", "Templates"], ["lists", "Pick lists"], ["senders", "Senders"], ["users", "Users"], ["activity", "Activity log"]];
 const WIDGETS = [["text", "Text"], ["textarea", "Long text"], ["select", "Dropdown"], ["multi", "Checkboxes (several)"], ["checkbox", "Yes / no"], ["date", "Date"]];
-const condText = (w) => (w || []).map((c) => `${c.field} ${"equals" in c ? "=" : "!="} ${c.equals ?? c.not_equals}`).join("\n");
-function parseConds(text) {
-  return text.split("\n").filter((l) => l.trim()).map((l) => {
-    const m = /^\s*([A-Za-z0-9_.]+)\s*(!=|=)\s*(.+?)\s*$/.exec(l);
-    if (!m) throw new Error(`Can't read condition "${l}". Use FIELD = VALUE or FIELD != VALUE.`);
-    return { field: m[1], [m[2] === "=" ? "equals" : "not_equals"]: m[3] };
-  });
-}
 const slugId = (s, max = 40) => s.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, max);
+// A field name is written for the admin from the label: "Cross streets" on WATER RESCUE -> WATERRESCUE.CROSSSTREETS
+const autoPath = (prefix, label) => { const t = (label || "").toUpperCase().replace(/[^A-Z0-9]+/g, "").slice(0, 40); return t ? prefix + "." + t : ""; };
+// A first template written from the form's fields: one LABEL: {{field}} line each, then the SENT BY lines.
+const genBody = (fields) => "<p>" + fields.map((f) => `${f.label.toUpperCase()}: {{${f.path}}}<br>`).join("\n") +
+  "\n<br>\nSENT BY: {{SENT_BY_NAME}}<br>\n{{SENT_BY_RANK}}</p>";
+const PACKS = [["career", "Career / combination department — structure fire, vehicle accident, wildland, callback, apparatus, general"],
+  ["volunteer", "Volunteer department — emergency callout, duty crew, training, meetings, general"],
+  ["basic", "Basic — one General Alert type"]];
+// Checkboxes for picking recipient groups (no Ctrl-click).
+function groupChecks(c, chosen, label, help) {
+  const boxes = c.groupList.filter((g) => g.active || chosen.includes(g.id)).map((g) => {
+    const cb = h("input", { type: "checkbox", value: g.id, checked: chosen.includes(g.id) });
+    return { cb, el: h("label", { class: "check small" }, cb, " " + g.name + " ", g.has_address ? null : tag("no address", "warn")) };
+  });
+  const el = h("div", { class: "wide" }, h("div", { class: "lbl" }, label),
+    boxes.length ? h("div", { class: "checkgrid" }, boxes.map((b) => b.el)) : h("p", { class: "muted small" }, "No groups yet — add them under Recipient groups first."),
+    help ? h("p", { class: "small muted" }, help) : null);
+  return { el, values: () => boxes.filter((b) => b.cb.checked).map((b) => b.cb.value), onchange: (fn) => boxes.forEach((b) => { b.cb.addEventListener("change", fn); }) };
+}
 
 export async function adminView(parts) {
   if (!isAdmin()) return show(h("p", {}, "Agency admins only."));
@@ -27,6 +38,10 @@ export async function adminView(parts) {
   const page = (title, ...body) => show(h("nav", { class: "subnav", "aria-label": "Admin" }, TABS.map(([k, l]) =>
     h("a", { href: "#/admin" + (k ? "/" + k : ""), class: k === sec ? "on" : "" }, l))), h("div", { class: "stack" }, h("h1", {}, title), ...body));
   const tname = Object.fromEntries(c.templates.map((t) => [t.id, t.subject]));
+  const fieldLabel = new Map();
+  for (const t of c.types) for (const f of t.fields) if (!fieldLabel.has(f.path)) fieldLabel.set(f.path, f.label);
+  const condSentence = (w) => (w || []).length
+    ? w.map((x) => `${fieldLabel.get(x.field) || x.field} ${"equals" in x ? "is" : "is not"} ${x.equals ?? x.not_equals}`).join(" and ") : "always";
   const typeName = Object.fromEntries(c.types.map((t) => [t.id, t.name]));
   const grp = (gid) => c.groups[gid]?.name || gid;
   const reloadAgency = async () => { await state.reboot(false); };
@@ -62,7 +77,7 @@ export async function adminView(parts) {
     const i = (idv, v, attrs = {}) => h("input", { id: idv, value: v ?? "", ...attrs });
     const name = i("name", ag.name), from = i("from", ag.mail_from_name || "", { placeholder: ag.name });
     const zone = h("select", { id: "tz" }, zones.map((z) => h("option", { value: z }, z.replace(/_/g, " ")))); zone.value = ag.time_zone;
-    const doms = i("doms", (ag.allowed_domains || []).join(", "), { placeholder: "e.g. fire.lacounty.gov (blank = any)" });
+    const doms = i("doms", (ag.allowed_domains || []).join(", "), { placeholder: "e.g. springfieldfd.gov (blank = any)" });
     const thr = i("thr", ag.large_send_threshold, { type: "number", min: 0 }), miss = i("miss", ag.missed_after_minutes, { type: "number", min: 1, max: 1440 });
     const up = i("up", ag.update_prefix), cx = i("cx", ag.cancel_prefix);
     const femails = h("textarea", { id: "femails", rows: 3, placeholder: "one address per line" }); femails.value = (secrets.failure_emails || []).join("\n");
@@ -164,23 +179,97 @@ export async function adminView(parts) {
 
   // ---------------------------------------------------------------- alert types
   if (sec === "types" && !id) {
-    const nm = h("input", { id: "nt-name", placeholder: "e.g. Structure Fire" }), cat = h("input", { id: "nt-cat", placeholder: "e.g. Incidents" });
-    const add = h("button", { class: "btn primary" }, "Add alert type");
+    const packBtn = h("button", { class: "btn", onclick: () => guard(async () => {
+      const sel = h("select", { id: "pack" }, PACKS.map(([v, l]) => h("option", { value: v }, l)));
+      if (!(await ask({ title: "Load a starter pack?", ok: "Load the pack", body: [
+        h("p", {}, "Adds a set of generic alert types, templates, groups and routing rules to rename and adjust. Nothing you already have is changed, and loading a pack twice adds nothing."),
+        sel, h("p", { class: "small muted" }, "The new groups start without Pager IDs — fill those in under Recipient groups.")] }))) return;
+      await q(sb.rpc("seed_pack", { p_agency: A, p_pack: sel.value }));
+      sb.rpc("log_event", { p_agency: A, p_action: "settings.starter_pack", p_summary: `Loaded the ${sel.value} starter pack`, p_detail: {} }).then(() => {}, () => {});
+      flash("Pack loaded. Rename anything you like, then put Pager IDs on the new groups.");
+      await loadConfig(true); adminView(["types"]);
+    }, packBtn) }, "Load a starter pack");
     return page("Alert types",
-      h("form", { class: "panel row tight", onsubmit: (e) => { e.preventDefault(); guard(async () => {
-        if (!nm.value.trim()) throw new Error("Name it first.");
-        const tid = nm.value.trim().toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim().slice(0, 60);
-        if (c.types.some((t) => t.id === tid)) throw new Error("There's already an alert type with that name.");
-        await q(sb.from("alert_types").insert({ agency_id: A, id: tid, name: nm.value.trim(), category: cat.value.trim() || null,
-          status: "needs_template", fields: [], sort: c.types.length }));
-        go("#/admin/types/" + enc(tid));
-      }, add); } }, h("div", { class: "grow" }, field("New alert type", nm)), h("div", { class: "grow" }, field("Category", cat)), add),
+      h("div", { class: "row" },
+        h("p", { class: "muted grow" }, "An alert type is one form on the Send page: its questions, who it goes to, and what the page says."),
+        packBtn, h("a", { class: "btn primary", href: "#/admin/types/new" }, "+ New alert type")),
       h("section", { class: "panel tablebox" }, h("table", {},
         h("thead", {}, h("tr", {}, ["Alert type", "Category", "Status", "Fields", "Rules", "Key"].map((x) => h("th", {}, x)))),
         h("tbody", {}, c.types.map((t) => h("tr", { class: "click" }, h("td", {}, h("a", { href: "#/admin/types/" + enc(t.id) }, t.name)),
           h("td", {}, t.category), h("td", {}, tag(nice(t.status), { active: "ok", needs_template: "warn" }[t.status] || "")),
           h("td", { class: "mono" }, t.fields.length), h("td", { class: "mono" }, c.rules.filter((r) => r.alert_type === t.id && r.active).length),
           h("td", { class: "mono" }, t.shortcut ? "F" + t.shortcut : "")))))));
+  }
+
+  // New alert type wizard: name it, add the questions, tick who gets it — Bellman writes the
+  // field names, the template and the routing rule itself.
+  if (sec === "types" && id === "new") {
+    const name = h("input", { id: "wz-name", placeholder: "e.g. Water Rescue" });
+    const cat = h("input", { id: "wz-cat", list: "wz-cats", placeholder: "e.g. Incidents" });
+    const cats = h("datalist", { id: "wz-cats" }, [...new Set(c.types.map((t) => t.category).filter(Boolean))].map((x) => h("option", { value: x })));
+    const listOpts = [["", "—"], ...c.listRows.map((L) => [L.id, L.name])];
+    let rows = [{ label: "Location", widget: "text" }, { label: "Details", widget: "textarea", required: true }];
+    const body = h("tbody", {});
+    const draw = () => {
+      body.textContent = "";
+      rows.forEach((f, i) => {
+        const set = (k) => (e) => { f[k] = e.target.type === "checkbox" ? e.target.checked : e.target.value; };
+        const sel = (opts, v, k, label) => { const el = h("select", { "aria-label": label, onchange: set(k) }, opts.map(([a, b]) => h("option", { value: a }, b))); el.value = v || ""; return el; };
+        body.append(h("tr", {},
+          h("td", {}, h("input", { value: f.label || "", "aria-label": "Question / label", placeholder: "e.g. Address", oninput: set("label") })),
+          h("td", {}, sel(WIDGETS, f.widget || "text", "widget", "Input")),
+          h("td", {}, sel(listOpts, f.list, "list", "Pick list")),
+          h("td", { class: "center" }, h("input", { type: "checkbox", checked: !!f.required, "aria-label": "Required", onchange: set("required") })),
+          h("td", { class: "nowrap" },
+            h("button", { type: "button", class: "btn small", "aria-label": "Move up", disabled: i === 0, onclick: () => { [rows[i - 1], rows[i]] = [rows[i], rows[i - 1]]; draw(); } }, "↑"),
+            h("button", { type: "button", class: "btn small", "aria-label": "Move down", disabled: i === rows.length - 1, onclick: () => { [rows[i + 1], rows[i]] = [rows[i], rows[i + 1]]; draw(); } }, "↓"),
+            h("button", { type: "button", class: "btn small danger", "aria-label": "Remove field", onclick: () => { rows.splice(i, 1); draw(); } }, "✕"))));
+      });
+    };
+    draw();
+    const to = groupChecks(c, [], "Send it to these groups", "Conditions (\u201conly when\u2026\u201d) can be added later under Routing rules.");
+    const create = h("button", { class: "btn primary" }, "Create alert type");
+    return page("New alert type", h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
+      const nm = name.value.trim();
+      if (!nm) throw new Error("Name it first.");
+      const tid = nm.toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim().slice(0, 60);
+      if (c.types.some((t) => t.id === tid)) throw new Error("There's already an alert type with that name.");
+      const prefix = tid.replace(/[^A-Z0-9]/g, "").slice(0, 20) || "ALERT";
+      const paths = new Set();
+      const fields = rows.filter((f) => f.label && f.label.trim()).map((f) => {
+        let path = autoPath(prefix, f.label), n = 2;
+        while (paths.has(path)) path = autoPath(prefix, f.label) + n++;
+        paths.add(path);
+        const out = { path, label: f.label.trim(), widget: f.widget || "text" };
+        if (["select", "multi"].includes(out.widget)) {
+          if (!f.list) throw new Error(`"${out.label}" is a ${out.widget === "multi" ? "checkbox" : "dropdown"} question and needs a pick list (make one under Pick lists).`);
+          out.list = f.list;
+        }
+        if (f.required) out.required = true;
+        return out;
+      });
+      if (!fields.length) throw new Error("Add at least one question.");
+      const groups = to.values();
+      let tplId = slugId(nm, 40) || "t" + Date.now().toString(36);
+      if (c.templates.some((t) => t.id === tplId)) tplId += "-" + Date.now().toString(36).slice(-4);
+      await q(sb.from("alert_types").insert({ agency_id: A, id: tid, name: nm, category: cat.value.trim() || null,
+        status: groups.length ? "active" : "needs_template", fields, tracks_incident: $("wz-trk").checked, sort: c.types.length }));
+      await q(sb.from("templates").insert({ agency_id: A, id: tplId, subject: tid, body: genBody(fields), source: "wizard" }));
+      if (groups.length) await q(sb.from("rules").insert({ agency_id: A, id: tplId + "-1", alert_type: tid, template: tplId,
+        when: [], to: groups, bcc: [], stop: false, chain: false, active: true, sort: c.rules.length, source: "wizard" }));
+      flash(groups.length ? "Created — it's live. Try it on the Send page in TEST mode first." : "Created. Pick who gets it under Routing rules to make it live.");
+      await loadConfig(true); go("#/admin/types/" + enc(tid));
+    }, create); } },
+      cats,
+      h("section", { class: "panel grid2" }, h("h2", { class: "wide" }, "1. What is it?"),
+        field("Name", name), field("Category (groups the Send page list)", cat)),
+      h("section", { class: "panel tablebox stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "2. The questions on the form"),
+        h("button", { type: "button", class: "btn small", onclick: () => { rows.push({ widget: "text" }); draw(); } }, "+ Add a question")),
+        h("table", { class: "fieldtable" }, h("thead", {}, h("tr", {}, ["Question / label", "Answered with", "Pick list (for dropdowns and checkboxes)", "Required", ""].map((x) => h("th", {}, x)))), body),
+        h("p", { class: "small muted" }, "Bellman writes the first page template from these questions — change its wording any time under Templates.")),
+      h("section", { class: "panel stack" }, h("h2", {}, "3. Who gets it?"), to.el,
+        h("div", {}, checkbox("wz-trk", "Show it on the incident board (updates, cancel and close)", false))),
+      h("div", {}, create)));
   }
 
   if (sec === "types") {
@@ -190,11 +279,16 @@ export async function adminView(parts) {
     const status = h("select", { id: "status" }, ["active", "needs_template", "retired"].map((s) => h("option", { value: s }, nice(s))));
     status.value = t.status;
     const key = h("input", { id: "key", value: t.shortcut || "", type: "number", min: 1, max: 9 });
-    const dedupe = h("select", { id: "dedupe", multiple: true, size: 5 }, t.fields.map((f) =>
-      h("option", { value: f.path, selected: (t.dedupe_fields || []).includes(f.path) }, f.label)));
+    const dedupeBoxes = t.fields.map((f) => {
+      const cb = h("input", { type: "checkbox", value: f.path, checked: (t.dedupe_fields || []).includes(f.path) });
+      return { cb, el: h("label", { class: "check small" }, cb, " " + f.label) };
+    });
+    const dedupe = h("div", { class: "wide" }, h("div", { class: "lbl" }, "Duplicate check: it's a repeat when these answers match a recent alert (none ticked = every answer)"),
+      h("div", { class: "checkgrid" }, dedupeBoxes.map((b) => b.el)));
     let rows = t.fields.map((f) => ({ ...f, _old: true }));
     const body = h("tbody", {});
     const listOpts = [["", "—"], ...c.listRows.map((L) => [L.id, L.name])];
+    const prefix = t.id.replace(/[^A-Z0-9]/g, "").slice(0, 20) || "ALERT";
     const draw = () => {
       body.textContent = "";
       rows.forEach((f, i) => {
@@ -202,17 +296,23 @@ export async function adminView(parts) {
         const sel = (opts, v, k, label) => { const s = h("select", { "aria-label": label, onchange: set(k) }, opts.map(([a, b]) => h("option", { value: a }, b))); s.value = v || ""; return s; };
         const showField = sel([["", "always"], ...rows.filter((x) => x !== f && x.path).map((x) => [x.path, x.label || x.path])], f.show_if?.field, "_sf", "Shown when field");
         showField.onchange = (e) => { f.show_if = e.target.value ? { field: e.target.value, in: f.show_if?.in || [] } : null; draw(); };
+        const ctrl = rows.find((x) => x.path === f.show_if?.field);
+        const ctrlItems = ctrl && ctrl.list ? c.lists[ctrl.list] || [] : [];
         const showIn = h("input", { "aria-label": "Shown when value is", placeholder: "value, value", value: (f.show_if?.in || []).join(", "),
+          list: ctrlItems.length ? "sidl-" + i : null,
           disabled: !f.show_if, onchange: (e) => { if (f.show_if) f.show_if.in = e.target.value.split(",").map((x) => x.trim()).filter(Boolean); } });
+        const showDl = ctrlItems.length ? h("datalist", { id: "sidl-" + i }, ctrlItems.map((v) => h("option", { value: v }))) : null;
+        const pathEl = f._old ? h("span", { class: "mono small" }, f.path) : h("input", { class: "mono", value: f.path || "", "aria-label": "Field name (written for you)",
+          placeholder: "fills in from the label", oninput: (e) => { f._pathTouched = true; f.path = e.target.value.toUpperCase().replace(/[^A-Z0-9_.]/g, ""); e.target.value = f.path; } });
         body.append(h("tr", {},
-          h("td", {}, h("input", { value: f.label || "", "aria-label": "Label", oninput: set("label") })),
-          h("td", {}, f._old ? h("span", { class: "mono small" }, f.path) : h("input", { class: "mono", value: f.path || "", "aria-label": "Field name",
-            placeholder: "SECTION.FIELD", oninput: (e) => { f.path = e.target.value.toUpperCase().replace(/[^A-Z0-9_.]/g, ""); e.target.value = f.path; } })),
+          h("td", {}, h("input", { value: f.label || "", "aria-label": "Label", oninput: (e) => { f.label = e.target.value;
+            if (!f._old && !f._pathTouched) { f.path = autoPath(prefix, f.label); pathEl.value = f.path; } } })),
+          h("td", {}, pathEl),
           h("td", {}, sel(WIDGETS, f.widget || "text", "widget", "Input")),
           h("td", {}, sel(listOpts, f.list, "list", "Pick list")),
           h("td", { class: "center" }, h("input", { type: "checkbox", checked: !!f.required, "aria-label": "Required", onchange: set("required") })),
           h("td", { class: "center" }, h("input", { type: "checkbox", checked: !!f.strict, "aria-label": "Only list values", onchange: set("strict") })),
-          h("td", {}, showField, showIn),
+          h("td", {}, showField, showIn, showDl),
           h("td", {}, h("input", { "aria-label": "CAD labels", placeholder: "LOC, LOCATION", value: (f.cad_labels || []).join(", "),
             title: "Labels in pasted CAD text that fill this field. A /pattern/ uses its first group.",
             oninput: (e) => { f.cad_labels = e.target.value.split(/,(?![^/]*\/)/).map((x) => x.trim()).filter(Boolean); } })),
@@ -225,11 +325,10 @@ export async function adminView(parts) {
     draw();
     const save = h("button", { class: "btn primary" }, "Save alert type");
     const rules = c.rules.filter((r) => r.alert_type === t.id);
-    const prefix = t.id.replace(/[^A-Z0-9]/g, "");
     return page(t.name, h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
       const paths = new Set();
       const fields = rows.map((f) => {
-        if (!f.path || !/^[A-Z0-9_]+(\.[A-Z0-9_]+)*$/.test(f.path)) throw new Error(`Field "${f.label || "?"}" needs a name like ${prefix}.LOCATION.`);
+        if (!f.path || !/^[A-Z0-9_]+(\.[A-Z0-9_]+)*$/.test(f.path)) throw new Error(`Give field "${f.label || "?"}" a label first — the name fills in from it.`);
         if (paths.has(f.path)) throw new Error(`Two fields are named ${f.path}.`);
         if (!f.label?.trim()) throw new Error(`Field ${f.path} needs a label.`);
         if (["select", "multi"].includes(f.widget) && !f.list) throw new Error(`"${f.label}" needs a pick list.`);
@@ -247,23 +346,23 @@ export async function adminView(parts) {
       if (status.value === "active" && !rules.some((r) => r.active)) throw new Error("Add a routing rule before making it active.");
       await q(sb.from("alert_types").update({ name: name.value.trim(), category: cat.value.trim() || null, status: status.value,
         shortcut: sc >= 1 && sc <= 9 ? sc : null, fields, tracks_incident: $("trk").checked,
-        dedupe_fields: [...dedupe.selectedOptions].map((o) => o.value).filter((p) => paths.has(p)) }).eq("agency_id", A).eq("id", t.id));
+        dedupe_fields: dedupeBoxes.filter((b) => b.cb.checked).map((b) => b.cb.value).filter((p) => paths.has(p)) }).eq("agency_id", A).eq("id", t.id));
       flash("Saved."); adminView(["types", t.id]);
     }, save); } },
       h("section", { class: "panel grid2" }, field("Name", name), field("Category (groups the list on the Send page)", cat), field("Status", status),
         field("Shortcut key (1–9 = F1–F9, blank for none)", key),
         h("div", {}, checkbox("trk", "Show on the incident board (updates, cancel and close)", t.tracks_incident)),
-        field("Duplicate check: the same values in these fields means a repeat (Ctrl/Cmd-click; none = every field)", dedupe)),
+        dedupe),
       h("section", { class: "panel tablebox stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "Form fields"),
         h("button", { type: "button", class: "btn small", onclick: () => { rows.push({ path: prefix + ".", label: "", widget: "text" }); draw(); } }, "+ Add field")),
-        h("p", { class: "small muted" }, "Templates use a field as {{FIELD NAME}}. Names can't change after saving, because templates and rules refer to them."),
-        h("table", { class: "fieldtable" }, h("thead", {}, h("tr", {}, ["Label", "Field name", "Input", "Pick list", "Required", "List only", "Shown when", "CAD labels", ""].map((x) => h("th", {}, x)))), body)),
+        h("p", { class: "small muted" }, "Field names are written for you from the label, and templates use them as {{FIELD NAME}}. A name can't change after saving, because templates and rules refer to it."),
+        h("table", { class: "fieldtable" }, h("thead", {}, h("tr", {}, ["Label", "Field name (written for you)", "Input", "Pick list", "Required", "List only", "Shown when", "CAD labels", ""].map((x) => h("th", {}, x)))), body)),
       h("div", {}, save)),
     h("section", { class: "panel tablebox stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "Routing rules"),
       h("a", { class: "btn small", href: `#/admin/rules/new?type=${enc(t.id)}` }, "+ Add rule")),
       h("p", { class: "muted small" }, "Every matching rule sends. If a matching rule is marked stop, the shared incident rules are skipped."),
       h("table", {}, h("tbody", {}, rules.length ? rules.map((r) => h("tr", { class: "click" },
-        h("td", { class: "mono small" }, h("a", { href: "#/admin/rules/" + enc(r.id) }, condText(r.when).replace(/\n/g, " · ") || "always")),
+        h("td", { class: "small" }, h("a", { href: "#/admin/rules/" + enc(r.id) }, condSentence(r.when))),
         h("td", { class: "mono small" }, h("a", { href: "#/admin/templates/" + enc(r.template) }, tname[r.template])), h("td", { class: "small" }, r.to.map(grp).join(", ")),
         h("td", {}, r.stop ? "stop" : ""), h("td", {}, r.active ? "on" : "off"))) : h("tr", {}, h("td", { class: "muted" }, "No rules yet."))))));
   }
@@ -281,7 +380,7 @@ export async function adminView(parts) {
     h("section", { class: "panel tablebox" }, h("table", {}, h("thead", {}, h("tr", {}, ["Rule", "Alert type", "When", "Subject", "To", "Stop", "On"].map((x) => h("th", {}, x)))),
       h("tbody", {}, rules.map((r) => h("tr", { class: "click" }, h("td", { class: "mono small" }, h("a", { href: "#/admin/rules/" + enc(r.id) }, r.id)),
         h("td", {}, r.chain ? "Shared incident" : typeName[r.alert_type] || r.alert_type),
-        h("td", { class: "mono small" }, condText(r.when).replace(/\n/g, " · ") || "always"), h("td", { class: "mono small" }, tname[r.template]),
+        h("td", { class: "small" }, condSentence(r.when)), h("td", { class: "mono small" }, tname[r.template]),
         h("td", { class: "small" }, r.to.map((g) => [grp(g), c.groups[g] && !c.groups[g].has_address ? [" ", tag("no address", "warn")] : null, h("br")])),
         h("td", {}, r.stop ? "yes" : ""), h("td", {}, r.active ? "on" : "off")))))));
   }
@@ -297,33 +396,92 @@ export async function adminView(parts) {
     scope.value = r.chain ? "__shared__" : r.alert_type || "";
     const tpl = h("select", { id: "tpl" }, h("option", { value: "" }, "Select…"), c.templates.map((t) => h("option", { value: t.id }, `${t.subject} (${t.id})`)));
     tpl.value = r.template;
-    const conds = h("textarea", { id: "conds", class: "code short", rows: 4 }); conds.value = condText(r.when);
-    const multi = (mid, chosen) => h("select", { id: mid, multiple: true, size: 10 }, c.groupList.map((g) =>
-      h("option", { value: g.id, selected: chosen.includes(g.id) }, g.name + (g.has_address ? "" : " — no address"))));
-    const to = multi("to", r.to), bcc = multi("bcc", r.bcc);
-    const each = h("input", { id: "each", class: "mono", value: r.foreach || "" }), sort = h("input", { id: "sort", value: r.sort, type: "number" });
+    // The fields a condition can look at: the chosen alert type's, or every active type's for a shared rule.
+    const fieldsFor = () => {
+      const ts = scope.value && scope.value !== "__shared__" ? c.types.filter((t) => t.id === scope.value) : c.types.filter((t) => t.status !== "retired");
+      const seen = new Map();
+      for (const t of ts) for (const f of t.fields) if (!seen.has(f.path)) seen.set(f.path, f);
+      return [...seen.values()];
+    };
+    let conds = (r.when || []).map((x) => ({ field: x.field, not: !("equals" in x), value: String(x.equals ?? x.not_equals ?? "") }));
+    const condBox = h("div", { class: "stack tight wide" });
+    const sentence = h("p", { class: "small muted wide", id: "rule-sentence" });
+    const to = groupChecks(c, r.to, "Page these groups");
+    const bcc = groupChecks(c, r.bcc, "Also page, without the others seeing (Bcc)");
+    const say = () => {
+      const subj = tpl.selectedOptions[0] && tpl.value ? tname[tpl.value] : "…";
+      const who = to.values().map(grp).concat(bcc.values().map(grp)).join(", ") || "…";
+      const when2 = conds.filter((x) => x.field).map((x) => `${fieldLabel.get(x.field) || x.field} ${x.not ? "is not" : "is"} ${x.value || "…"}`).join(" and ");
+      sentence.textContent = `This rule sends \u201c${subj}\u201d to ${who}` + (when2 ? ` when ${when2}.` : " every time.");
+    };
+    const drawConds = () => {
+      const fs = fieldsFor();
+      condBox.textContent = "";
+      conds.forEach((cd, i) => {
+        const extra = cd.field && !fs.some((f) => f.path === cd.field) ? [h("option", { value: cd.field }, cd.field)] : [];
+        const fsel = h("select", { "aria-label": "Field" }, h("option", { value: "" }, "Pick a field…"),
+          fs.map((f) => h("option", { value: f.path }, f.label)), extra);
+        fsel.value = cd.field || "";
+        fsel.onchange = () => { cd.field = fsel.value; drawConds(); };
+        const osel = h("select", { "aria-label": "Is or is not" }, h("option", { value: "is" }, "is"), h("option", { value: "not" }, "is not"));
+        osel.value = cd.not ? "not" : "is";
+        osel.onchange = () => { cd.not = osel.value === "not"; say(); };
+        const f = fs.find((x) => x.path === cd.field);
+        const items = f && f.list ? c.lists[f.list] || [] : [];
+        const vin = h("input", { "aria-label": "Value", value: cd.value ?? "", list: items.length ? "cdl-" + i : null,
+          placeholder: items.length ? "pick or type an answer" : "the answer to match",
+          oninput: (e) => { cd.value = e.target.value; say(); } });
+        const dl = items.length ? h("datalist", { id: "cdl-" + i }, items.map((v) => h("option", { value: v }))) : null;
+        condBox.append(h("div", { class: "row tight condrow" }, h("span", { class: "muted small cword" }, i ? "and" : "when"),
+          fsel, osel, vin, dl,
+          h("button", { type: "button", class: "btn small danger", "aria-label": "Remove condition", onclick: () => { conds.splice(i, 1); drawConds(); } }, "✕")));
+      });
+      condBox.append(h("div", {}, h("button", { type: "button", class: "btn small", id: "add-cond",
+        onclick: () => { conds.push({ field: "", not: false, value: "" }); drawConds(); } },
+        conds.length ? "+ and…" : "+ Only when an answer matches…")));
+      say();
+    };
+    scope.addEventListener("change", drawConds);
+    tpl.addEventListener("change", say);
+    to.onchange(say); bcc.onchange(say);
+    drawConds();
+    const eachOpts = fieldsFor().filter((f) => f.widget === "multi");
+    const each = h("select", { id: "each" }, h("option", { value: "" }, "No — one page covers them all"),
+      eachOpts.map((f) => h("option", { value: f.path }, f.label)),
+      r.foreach && !eachOpts.some((f) => f.path === r.foreach) ? h("option", { value: r.foreach }, r.foreach) : null);
+    each.value = r.foreach || "";
+    const sort = h("input", { id: "sort", value: r.sort, type: "number" });
     const save = h("button", { class: "btn primary" }, "Save rule");
     const del = isNew ? null : h("button", { type: "button", class: "btn danger", onclick: async () => {
       if (!(await ask({ title: "Delete this rule?", ok: "Delete", danger: true }))) return;
       await guard(async () => { await q(sb.from("rules").delete().eq("agency_id", A).eq("id", r.id)); flash("Rule deleted."); go("#/admin/rules"); });
     } }, "Delete rule");
-    return page(isNew ? "New rule" : "Rule " + r.id, h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
+    return page(isNew ? "New rule" : "Rule: " + (tname[r.template] || r.id), h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
       if (!tpl.value) throw new Error("Pick a template.");
+      const when2 = conds.filter((cd) => cd.field).map((cd) => {
+        if (!String(cd.value ?? "").trim()) throw new Error("Give every condition an answer to match, or remove the empty row.");
+        return cd.not ? { field: cd.field, not_equals: String(cd.value).trim() } : { field: cd.field, equals: String(cd.value).trim() };
+      });
       const chain = scope.value === "__shared__";
-      const row = { alert_type: chain ? null : scope.value, chain, when: parseConds(conds.value), template: tpl.value,
-        to: [...to.selectedOptions].map((o) => o.value), bcc: [...bcc.selectedOptions].map((o) => o.value),
-        stop: $("stop").checked, active: $("active").checked, foreach: each.value.trim() || null, sort: Number(sort.value) || 0 };
-      if (!row.to.length && !row.bcc.length) throw new Error("Pick at least one group to page.");
+      const row = { alert_type: chain ? null : scope.value, chain, when: when2, template: tpl.value,
+        to: to.values(), bcc: bcc.values(),
+        stop: $("stop").checked, active: $("active").checked, foreach: each.value || null, sort: Number(sort.value) || 0 };
+      if (!row.to.length && !row.bcc.length) throw new Error("Tick at least one group to page.");
       if (isNew) {
         row.id = "r" + Date.now().toString(36); row.source = "admin"; row.agency_id = A;
         await q(sb.from("rules").insert(row)); flash("Rule added."); go("#/admin/rules/" + row.id);
       } else { await q(sb.from("rules").update(row).eq("agency_id", A).eq("id", r.id)); flash("Rule saved."); }
-    }, save); } }, h("section", { class: "panel grid2" }, field("Applies to", scope), field("Template", tpl),
-      field("Conditions, one per line (all must match). Example: REPAIRREQUEST.SELECTFIELDMECHANICTOALERT = R16", conds, true),
-      field("Page these groups (Ctrl/Cmd-click for several)", to), field("Also page (Bcc)", bcc),
-      field("One page per selected value of (optional field name)", each), field("Order", sort),
-      checkbox("stop", "Stop: skip shared incident rules when this one sends", r.stop), checkbox("active", "Rule is on", r.active)),
-      h("div", { class: "toolbar" }, save, del)));
+    }, save); } },
+      h("section", { class: "panel grid2" }, sentence,
+        field("Applies to", scope), field("The page it sends (template)", tpl),
+        h("div", { class: "wide" }, h("div", { class: "lbl" }, "Only when (no conditions = every time this alert type is sent)"), condBox),
+        to.el),
+      h("details", { class: "panel" }, h("summary", {}, "Advanced"),
+        h("div", { class: "grid2" }, bcc.el,
+          field("Send one page per ticked answer of", each, false, "For checkbox questions: each ticked answer gets its own page to the groups above."),
+          field("Order (rules run lowest first)", sort),
+          checkbox("stop", "Stop: skip shared incident rules when this one sends", r.stop))),
+      h("div", { class: "row tight" }, h("div", {}, checkbox("active", "Rule is on", r.active)), h("div", { class: "toolbar grow" }, save, del))));
   }
 
   // ---------------------------------------------------------------- groups
@@ -376,7 +534,7 @@ export async function adminView(parts) {
       field("Notes", notes, true), checkbox("on", "Group is on", g.active)), h("div", {}, save)),
     rules.length ? h("section", { class: "panel tablebox" }, h("h2", {}, "Rules that page this group"), h("table", {}, h("tbody", {}, rules.map((r) =>
       h("tr", { class: "click" }, h("td", {}, h("a", { href: "#/admin/rules/" + enc(r.id) }, r.id)), h("td", {}, r.chain ? "Shared incident" : typeName[r.alert_type]),
-        h("td", { class: "mono small" }, condText(r.when).replace(/\n/g, " · ")), h("td", { class: "mono small" }, tname[r.template])))))) : null);
+        h("td", { class: "small" }, condSentence(r.when)), h("td", { class: "mono small" }, tname[r.template])))))) : null);
   }
 
   // ---------------------------------------------------------------- templates
@@ -417,6 +575,14 @@ export async function adminView(parts) {
     if (!L) return page("Not found");
     const name = h("input", { id: "name", value: L.name });
     const items = h("textarea", { id: "items", class: "code" }); items.value = (c.lists[id] || []).join("\n");
+    const count = h("span", { class: "muted small" });
+    const recount = () => { const n = items.value.split("\n").filter((l) => l.trim()).length; count.textContent = n + (n === 1 ? " item" : " items"); };
+    items.addEventListener("input", recount); recount();
+    const sortBtn = h("button", { type: "button", class: "btn small", onclick: () => {
+      items.value = [...new Set(items.value.split("\n").map((x) => x.replace(/\s+/g, " ").trim()).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).join("\n");
+      recount();
+    } }, "Sort A to Z");
     const usedBy = c.types.filter((t) => t.status !== "retired").flatMap((t) => t.fields.filter((f) => f.list === id).map((f) => `${t.name} · ${f.label}`));
     const save = h("button", { class: "btn primary" }, "Save list");
     return page(L.name, h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
@@ -427,7 +593,9 @@ export async function adminView(parts) {
       if (vals.length) await q(sb.from("list_items").insert(vals.map((value, sort) => ({ agency_id: A, list_id: id, value, sort }))));
       flash(`Saved ${vals.length} items.`); await loadConfig(true);
     }, save); } }, h("div", { class: "row" },
-      h("section", { class: "panel grow stack" }, field("List name", name), field("Items, one per line, in display order", items)),
+      h("section", { class: "panel grow stack" }, field("List name", name),
+        field("Items, one per line, in display order (paste a column from a spreadsheet)", items),
+        h("div", { class: "row tight" }, sortBtn, count)),
       h("section", { class: "panel grow stack" }, h("h2", {}, "Used by"), usedBy.length ? usedBy.map((u) => h("p", { class: "small" }, u)) : h("p", { class: "muted small" }, "Not used by any form field."),
         h("p", { class: "small muted" }, "For routing fields a value only pages someone if a routing rule matches it."))), h("div", {}, save)));
   }
@@ -517,7 +685,8 @@ async function templateEditor(c, id, page, typeName) {
   const t = c.templates.find((x) => x.id === id);
   if (!t) return page("Not found");
   const usedRules = c.rules.filter((r) => r.template === id);
-  const types = c.types.filter((x) => usedRules.some((r) => r.alert_type === x.id || r.chain));
+  const types = usedRules.length ? c.types.filter((x) => usedRules.some((r) => r.alert_type === x.id || r.chain))
+    : c.types.filter((x) => x.status !== "retired");
   const fieldMap = new Map();
   for (const ty of types) for (const f of ty.fields) if (!fieldMap.has(f.path)) fieldMap.set(f.path, f.label);
   const recent = types.length ? await q(sb.from("sends").select("id, created_at, alert_type, values, sender_name").eq("agency_id", A)
@@ -573,7 +742,15 @@ async function templateEditor(c, id, page, typeName) {
     h("section", { class: "panel stack" }, field("Subject (first line of the page)", subj),
       field("Body — fields go in {{FIELD NAME}}", body),
       h("div", {}, h("div", { class: "lbl" }, "Insert a field"), tokens),
-      h("p", { class: "small muted" }, "Lines that hold only fields that are all empty are left out. Typed values are escaped automatically.")),
+      h("div", {}, h("button", { type: "button", class: "btn small", onclick: () => {
+        const missing = [...fieldMap].filter(([pth]) => !body.value.includes(`{{${pth}}}`));
+        if (!missing.length) return flash("Every form field is already in the template.");
+        const at = body.selectionStart ?? body.value.length;
+        const lines = missing.map(([pth, l]) => `${l.toUpperCase()}: {{${pth}}}<br>`).join("\n");
+        body.value = body.value.slice(0, at) + lines + body.value.slice(at);
+        refresh();
+      } }, "Add the form's missing fields"),
+      h("p", { class: "small muted" }, "Lines that hold only fields that are all empty are left out. Typed values are escaped automatically."))),
     h("section", { class: "panel stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "Live preview"), source),
       lint, h("div", { class: "lbl" }, "SNPP page / Active911 text"), h("div", { class: "msg" }, pageOut),
       h("div", { class: "lbl" }, "Email"), mail,

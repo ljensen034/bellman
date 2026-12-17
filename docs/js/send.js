@@ -7,7 +7,7 @@ import { sb, state, E, h, $, q, show, flash, guard, go, tag, enc, field, ask, in
 const SECTION = { INCIDENTINFORMATION: "Incident", BRUSHINFORMATION: "Brush",
   ISTHEREACOMMUNICATIONSPLANISSUED: "Communications plan", CMPCH: "Communications plan" };
 const sectionOf = (f) => f.section || (f.path === "INCIDENTINFORMATION.SPECIALTYNOTES" ? "Specialty alert" : SECTION[f.path.split(".")[0]] || "Details");
-const KNOWN_ORDER = ["Incidents", "Emergency", "Staffing & duty", "Fleet & health", "LACC systems"];
+const KNOWN_ORDER = ["Incidents", "Emergency", "Staffing & duty", "Staffing", "Fleet & health", "Fleet", "Events"];
 
 function pickSenderView() {
   const sel = h("select", { id: "sender" }, h("option", { value: "" }, "Select…"));
