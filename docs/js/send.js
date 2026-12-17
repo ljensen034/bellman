@@ -1,7 +1,8 @@
 // Send Alert: pick a type, fill the form (or reuse a recent alert / preset / draft), preview exactly
 // what Active911 receives, then send now, schedule, or request approval for a large send.
+import { check as checkFailures } from "./alarm.js";
 import { sb, state, E, h, $, q, show, flash, guard, go, tag, enc, field, ask, invoke, loadConfig, drafts, qs, when, tz,
-  agency, canLarge, canSchedule, sender, isAdmin } from "./core.js";
+  agency, canLarge, canSchedule, sender, isAdmin, canCad, mode, allowedModes, MODES, modeTag } from "./core.js";
 
 const SECTION = { INCIDENTINFORMATION: "Incident", BRUSHINFORMATION: "Brush",
   ISTHEREACOMMUNICATIONSPLANISSUED: "Communications plan", CMPCH: "Communications plan" };
@@ -34,7 +35,6 @@ export async function sendView() {
   live.filter((t) => !t.shortcut).forEach((t) => (cats[t.category || "Other"] ||= []).push(t));
   const order = [...KNOWN_ORDER.filter((k) => cats[k]), ...Object.keys(cats).filter((k) => !KNOWN_ORDER.includes(k) && k !== "Other").sort(),
     ...(cats.Other ? ["Other"] : [])];
-  const forced = ag.force_test_mode;
   const hasTest = !!c.status.has_test_pager;
   const threshold = ag.large_send_threshold || 0;
 
@@ -49,7 +49,9 @@ export async function sendView() {
     if (src) { initial = src.values; params.set("type", src.alert_type); }
   }
 
-  let alert = null, timer = null, last = null, clientKey = null, busy = false, sentJson = null;
+  const md = parent ? parent.mode : mode();   // follow-ups go out in the original alert's mode
+  const blocked = !allowedModes().includes(md);
+  let alert = null, timer = null, last = null, clientKey = null, busy = false, sentJson = null, recentSame = [];
 
   // ---------------------------------------------------------------- left: types + recent
   const typeBtn = (t) => h("button", { type: "button", class: "type" + (t.status !== "active" ? " dim" : ""), "data-id": t.id,
@@ -71,13 +73,15 @@ export async function sendView() {
   const title = h("h1", {}), sub = h("p", { class: "muted small" });
   const presetSel = h("select", { id: "preset", "aria-label": "Preset", onchange: () => applyPreset() }, h("option", { value: "" }, "Presets…"));
   const presetBar = h("div", { class: "toolbar" }, presetSel,
+    canCad() ? h("button", { type: "button", class: "btn small", onclick: cadPaste }, "Paste from CAD") : null,
     h("button", { type: "button", class: "btn small", onclick: savePreset }, "Save as preset"),
     h("button", { type: "button", class: "btn small", onclick: deletePreset, id: "preset-del", disabled: true }, "Delete preset"),
     h("button", { type: "button", class: "btn small", onclick: clearForm }, "Clear form"));
   const note = h("textarea", { id: "note", rows: 2, placeholder: "Optional — added at the end as NOTE: …" });
   const followBox = parent ? h("div", { class: "alert-info stack" },
     h("div", {}, h("b", {}, "Update to alert #" + parent.id), " sent " + when(parent.created_at) + " by " + parent.sender_name + ". ",
-      `Subjects start with "${ag.update_prefix.trim()}". Change what's different and add a note.`,
+      `Subjects start with "${ag.update_prefix.trim()}". Change what's different and add a note. `,
+      parent.mode !== "live" ? ["It goes out in ", modeTag(parent.mode), " mode, like the original. "] : null,
       " ", h("a", { href: "#/history/" + parent.id }, "View original")),
     field("Note", note)) : null;
 
@@ -94,21 +98,20 @@ export async function sendView() {
     h("div", { class: "sender" }, "SENT BY: ", sender().name, " · ", sender().rank));
   const empty = h("div", {}, h("h1", {}, "Pick an alert type"),
     h("p", { class: "muted" }, most.length ? `Choose from the list, or press F1–F${most.length} for the most used alerts.` : "Choose from the list."),
-    h("p", { class: "small muted" }, "Ctrl+Enter sends · Ctrl+Shift+Enter sends to the test group"));
+    h("p", { class: "small muted" }, "Ctrl+Enter sends in the mode shown at the top: LIVE, TRAINING (test group only) or TEST (nothing sent)."));
 
   // ---------------------------------------------------------------- right: preview + send
   const problems = h("div", { class: "alert-bad hidden" }), warnings = h("div", { class: "alert-warn hidden" });
   const list = h("div", { class: "stack" }, h("p", { class: "muted" }, "What Active911 will receive appears here as you type."));
   const count = h("span", { class: "small muted" });
-  const bTest = h("button", { type: "button", class: "btn testbtn", disabled: true, onclick: () => submit("test") }, "Send to test group");
-  const bLive = h("button", { type: "button", class: "btn primary", disabled: true, onclick: () => submit("live") }, "Send alert");
+  const bLive = h("button", { type: "button", class: "btn primary send-" + md, disabled: true, onclick: () => submit() }, "Send alert");
   const result = h("div", { class: "hidden" });
 
   const layout = h("div", { class: "send" }, types,
     h("section", { class: "panel stack", "aria-label": "Alert form" }, empty, form),
     h("section", { class: "stack preview", "aria-label": "Preview and send" },
       h("div", { class: "panel stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "Preview"), count), problems, warnings, list),
-      h("div", { class: "actions sendbar" }, bTest, bLive), result));
+      h("div", { class: "actions sendbar" }, md !== "live" ? modeTag(md) : null, bLive), result));
   show(layout);
 
   // ---------------------------------------------------------------- form building
@@ -200,6 +203,7 @@ export async function sendView() {
     sub.textContent = alert.status === "active" ? (draft && !parent ? "Restored your unsent draft." : "") : "No template yet — preview only.";
     fill(values || draft || {});
     loadPresets();
+    loadRecentSame();
     layout.classList.add("chosen");   // phones: hide the type list while filling in the form
     if (innerWidth < 760) window.scrollTo(0, 0);
   }
@@ -258,8 +262,12 @@ export async function sendView() {
     try { sched = sendAtIso(); if (sched && Date.parse(sched) < Date.now() + 60000) p.push("Pick a send time at least a minute from now."); }
     catch (e) { p.push(e.message); }
     const groupCount = E.countGroups(messages.filter((m) => m.deliverable));
-    const large = !forced && threshold > 0 && groupCount >= threshold;
-    last = { messages, groupCount, large, sched };
+    const large = md === "live" && threshold > 0 && groupCount >= threshold;
+    const dup = !parent && md !== "test" ? E.findDuplicate(alert, values, recentSame) : null;
+    if (dup) w.unshift(`Possible duplicate: the same ${alert.name} went out at ${when(dup.created_at).slice(-5)} (#${dup.id}, ${dup.sender_name}).`);
+    if (md === "training" && !hasTest) p.push("TRAINING mode needs the test group Pager ID (Admin › Delivery).");
+    if (blocked) p.push(`Your account can't send in ${MODES[md].label} mode.`);
+    last = { messages, groupCount, large, sched, dup };
     list.textContent = "";
     for (const m of messages) list.append(h("article", { class: "msg" },
       h("div", { class: "msg-h" }, h("div", { class: "to" }, "To: " + (m.to.map((g) => g.name).join(", ") || "—") +
@@ -271,11 +279,12 @@ export async function sendView() {
       large ? tag("large send", "warn") : "");
     listItems(warnings, w); listItems(problems, p);
     const ready = alert.status === "active" && messages.length && !p.length;
-    bLive.textContent = forced ? "Live sending is off (test mode)" : large && !canLarge() ? (sched ? "Schedule — needs approval" : "Request approval")
-      : sched ? "Schedule alert" : parent ? "Send update" : "Send alert";
-    bLive.disabled = busy || forced || !(ready && messages.some((m) => m.deliverable));
-    bTest.disabled = busy || !ready || !hasTest || !!sched;
-    bTest.title = !hasTest ? "An admin needs to set the test group Pager ID." : sched ? "Test sends go out right away; turn off scheduling." : "";
+    const what = parent ? "update" : "alert";
+    bLive.textContent = md === "test" ? (sched ? `Schedule test (nothing is sent)` : `Run test — nothing is sent`)
+      : md === "training" ? (sched ? `Schedule ${what} to test group` : `Send ${what} to test group`)
+      : large && !canLarge() ? (sched ? "Schedule — needs approval" : "Request approval")
+      : sched ? `Schedule ${what}` : `Send ${what}`;
+    bLive.disabled = busy || !(ready && (md !== "live" || messages.some((m) => m.deliverable)));
   }
   if (parent) note.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(preview, 250); });
 
@@ -302,38 +311,73 @@ export async function sendView() {
     return ask({ title: sched ? "Schedule this alert?" : parent ? "Send this update live?" : "Send this alert live?", ok: sched ? "Schedule" : "Send now",
       body: [h("p", { class: "muted" }, head), h("ul", { class: "confirm-list" }, lines)] });
   }
-  async function submit(mode) {
-    if (busy || !alert || !last) return;
-    if (mode === "live" && !(await confirmLive())) return;
-    busy = true; bLive.disabled = bTest.disabled = true;
-    report("ok", mode === "test" ? "Paging the test group…" : last.sched ? "Scheduling…" : "Sending to Active911… SNPP pages can take up to 20 seconds.");
-    const body = { action: "send", alert_type: alert.id, values: visibleValues(), mode, confirm: mode === "live",
-      confirm_large: mode === "live" && last.large && canLarge(), client_key: clientKey, send_at: mode === "live" ? last.sched : null,
+  async function submit() {
+    if (busy || !alert || !last || bLive.disabled) return;
+    if (last.dup && !(await ask({ title: "Send it again?", ok: "Send anyway", danger: true, cancel: "Don't send",
+      body: [h("p", {}, `The same ${alert.name} went out at ${when(last.dup.created_at)} (#${last.dup.id}) by ${last.dup.sender_name}.`),
+        h("p", { class: "small muted" }, "If this is a new incident or new information, send it anyway. To add to the earlier alert, use Send update from its history page.")] }))) return;
+    if (md === "live" && !(await confirmLive())) return;
+    if (md === "training" && !(await ask({ title: last.sched ? "Schedule for the test group?" : "Send to the test group?", ok: last.sched ? "Schedule" : "Send",
+      body: [h("p", {}, "TRAINING mode: this goes only to the Active911 test group, not to the groups shown in the preview.")] }))) return;
+    busy = true; bLive.disabled = true;
+    report("ok", md === "test" ? "Recording the test…" : last.sched ? "Scheduling…" : md === "training" ? "Paging the test group…" : "Sending to Active911… SNPP pages can take up to 20 seconds.");
+    const body = { action: "send", alert_type: alert.id, values: visibleValues(), mode: md, confirm: md === "live",
+      confirm_large: md === "live" && last.large && canLarge(), confirm_duplicate: !!last.dup, client_key: clientKey, send_at: last.sched,
       parent_id: parent?.id || null, note: parent ? note.value.trim() : null };
     let r = await invoke(body);
     if (r.needs_large_confirm) {   // threshold changed since the page loaded
       if (await ask({ title: `Large send: ${r.group_count} groups`, typed: String(r.group_count), ok: "Send" })) r = await invoke({ ...body, confirm_large: true });
     }
+    if (r.needs_duplicate_confirm) {   // someone else sent it a moment ago
+      if (await ask({ title: "Send it again?", ok: "Send anyway", danger: true, cancel: "Don't send", body: [h("p", {}, r.error)] }))
+        r = await invoke({ ...body, confirm_duplicate: true });
+      else r = { error: "Not sent: possible duplicate." };
+    }
     busy = false;
     if (r.error) { report("bad", r.error + (r.problems ? " " + r.problems.join(" ") : "")); preview(); return; }
     clientKey = crypto.randomUUID();
-    if (r.mode === "live" || r.outbox_id) sentJson = JSON.stringify(raw());
+    if (r.mode !== "test" || r.outbox_id) sentJson = JSON.stringify(raw());
     if (r.outbox_id) {
       report(r.status === "awaiting_approval" ? "warn" : "ok", r.message, ["#/queue", "Open the queue"]);
       if (!parent) drafts.clear(alert.id);
       preview(); return;
     }
     const bad = r.results.filter((x) => x.status !== "sent");
-    const label = r.mode === "test" ? "Sent to the test group" : parent ? "Update sent" : "Alert sent";
-    if (!bad.length) report("ok", `${label}: ${r.results.length} message(s) via ${[...new Set(r.results.map((x) => x.channel))].join(", ")}.`, ["#/history/" + r.send_id, "View in history"]);
+    const label = r.mode === "training" ? "Sent to the test group" : parent ? "Update sent" : "Alert sent";
+    if (r.mode === "test") report("ok", `TEST recorded: ${r.results.length} message(s) rendered, nothing sent.`, ["#/history/" + r.send_id, "View in history"]);
+    else if (!bad.length) report("ok", `${label}: ${r.results.length} message(s) via ${[...new Set(r.results.map((x) => x.channel))].join(", ")}.`, ["#/history/" + r.send_id, "View in history"]);
     else report("bad", `${label} with problems: ` + bad.map((x) => `${x.subject} — ${x.detail}`).join("; ") +
       " Supervisors on the failure list were alerted.", ["#/history/" + r.send_id, "View in history"]);
-    if (r.mode === "live" && !parent) drafts.clear(alert.id);
+    if (r.mode !== "test" && !parent) drafts.clear(alert.id);
+    if (r.status === "failed" || r.status === "partial" || r.status === "no_recipient") checkFailures();
+    loadRecentSame();
+  }
+
+  // ---------------------------------------------------------------- duplicates and CAD paste
+  async function loadRecentSame() {
+    if (!alert || parent || md === "test" || !ag.duplicate_window_minutes) { recentSame = []; preview(); return; }
+    const since = new Date(Date.now() - ag.duplicate_window_minutes * 60000).toISOString();
+    recentSame = await q(sb.from("sends").select("id, created_at, values, sender_name").eq("agency_id", ag.id).eq("alert_type", alert.id)
+      .eq("mode", md).is("followup", null).gte("created_at", since).order("id", { ascending: false }).limit(20)).catch(() => []);
     preview();
+  }
+  async function cadPaste() {
+    if (!alert) return flash("Pick an alert type first.", "bad");
+    const text = await ask({ title: "Paste from CAD", ok: "Fill the form",
+      body: [h("p", { class: "muted small" }, "Paste the incident text. Lines like LOCATION: 123 MAIN ST fill the matching fields. Check every value before sending.")],
+      input: { label: "CAD text", multiline: true } });
+    if (!text || !String(text).trim()) return;
+    const r = E.parseCad(text, alert, c.lists);
+    if (!r.filled.length) return flash("Nothing in that text matched this form's fields. An admin can add CAD labels under Admin › Alert types.", "bad");
+    fill({ ...raw(), ...r.values });
+    sb.rpc("log_event", { p_agency: ag.id, p_action: "alert.cad_paste", p_summary: `Filled ${r.filled.length} field(s) of ${alert.name} from CAD text`,
+      p_detail: { filled: r.filled.map((x) => x.label), skipped: r.skipped.map((x) => x.label) } }).then(() => {}, () => {});
+    sub.textContent = `Filled ${r.filled.length} field${r.filled.length > 1 ? "s" : ""} from CAD: ${r.filled.map((x) => x.label).join(", ")}.` +
+      (r.skipped.length ? ` Not filled: ${r.skipped.map((x) => `${x.label} "${x.value}" (${x.why})`).join("; ")}.` : "") + " Check before sending.";
   }
 
   document.onkeydown = (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); if (e.shiftKey ? !bTest.disabled : !bLive.disabled) submit(e.shiftKey ? "test" : "live"); return; }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); submit(); return; }
     const m = /^F([1-9])$/.exec(e.key);
     if (!m || parent) return;
     const t = most.find((x) => x.shortcut === Number(m[1]));

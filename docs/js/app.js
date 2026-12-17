@@ -1,10 +1,12 @@
 // Bellman — start-up, navigation and routing (GitHub Pages + Supabase).
-import { sb, state, h, q, show, flash, nav, prefs, isAdmin, canSend, canLarge, agency } from "./core.js";
+import { sb, state, h, q, show, flash, nav, prefs, drafts, isAdmin, canSend, canLarge, agency, MODES, allowedModes, mode, setMode } from "./core.js";
 import { loginView, passwordView, mfaChallengeView, mfaEnrollView, accountView } from "./auth.js";
 import { sendView } from "./send.js";
 import { historyView, historyDetail, queueView } from "./activity.js";
 import { adminView } from "./admin.js";
 import { platformView } from "./platform.js";
+import { boardView, statusView } from "./board.js";
+import { startWatch, stopWatch } from "./alarm.js";
 
 // Invite and password-reset links land here with tokens in the address; ask for a password first.
 let needPassword = /type=(invite|recovery)/.test(location.hash) ? (/type=invite/.test(location.hash) ? "welcome" : "reset") : null;
@@ -38,6 +40,18 @@ async function boot(routeAfter = true) {
     if (mfaNeeded && !factors.length) return mfaEnrollView({ required: true });
     if (state.aal === "aal2" || !mfaNeeded) await loadMe();   // memberships' sender names need MFA to read
     if (!state.cur && !state.me.profile.platform_admin) return noAccess("You aren't a member of any agency yet. Ask your agency admin for an invite.");
+    if (state.cur) {
+      startWatch();
+      const k = "signed:" + state.me.user.id + ":" + state.cur.agency_id;
+      try {
+        if (!sessionStorage.getItem(k)) {
+          sessionStorage.setItem(k, "1");
+          sb.rpc("log_event", { p_agency: state.cur.agency_id, p_action: "session.signed_in",
+            p_summary: `Signed in (${state.aal === "aal2" ? "with authenticator code" : "password only"})`,
+            p_detail: { aal: state.aal, agent: navigator.userAgent.slice(0, 160) } }).then(() => {}, () => {});
+        }
+      } catch (_) { /* storage off */ }
+    }
     if (routeAfter) await route();
     else renderNav();
   } catch (e) {
@@ -68,10 +82,19 @@ function renderNav() {
   const ag = agency();
   const ms = state.me.memberships;
   document.getElementById("agency-name").textContent = ag ? ag.name : "Platform";
+  const m = ag ? mode() : "live";
+  document.body.classList.remove("mode-live", "mode-training", "mode-test");
+  document.body.classList.add("mode-" + m);
+  let bar = document.getElementById("modebar");
+  if (!bar) { bar = h("div", { id: "modebar", class: "modebar", role: "status" }); document.querySelector(".top").after(bar); }
+  bar.textContent = ag && m !== "live" && canSend() ? MODES[m].note : "";
+  bar.classList.toggle("hidden", !(ag && m !== "live" && canSend()));
   n.append(...[
     ag && canSend() ? link("send", "Send Alert") : null,
     ag ? link("queue", "Queue", queueCount ? h("span", { class: "badge", "aria-label": `${queueCount} waiting for approval` }, String(queueCount)) : null) : null,
+    ag ? link("board", "Board") : null,
     ag ? link("history", "History") : null,
+    ag ? link("status", "Status") : null,
     ag && isAdmin() ? link("admin", "Admin") : null,
     state.me.profile.platform_admin ? link("platform", "Agencies") : null,
     ms.length > 1 ? (() => {
@@ -82,9 +105,18 @@ function renderNav() {
       s.value = state.cur?.agency_id || "";
       return s;
     })() : null,
-    ag ? (ag.force_test_mode ? h("span", { class: "pill test" }, "TEST MODE") : h("span", { class: "pill live" }, "LIVE")) : null,
+    ag && canSend() ? h("div", { class: "modes", role: "radiogroup", "aria-label": "Sending mode" }, allowedModes().map((m) =>
+      h("button", { type: "button", role: "radio", "aria-checked": String(m === mode()), class: "mode-btn mode-" + m + (m === mode() ? " on" : ""),
+        title: MODES[m].note, onclick: () => {
+          if (m === mode()) return;
+          const from = mode();
+          setMode(m);
+          sb.rpc("log_event", { p_agency: state.cur.agency_id, p_action: "session.mode_changed", p_summary: `Switched from ${MODES[from].label} to ${MODES[m].label}`,
+            p_detail: { from, to: m } }).then(() => {}, () => {});
+          route();
+        } }, MODES[m].label))) : null,
     link("account", state.me.user.email.split("@")[0]),
-    h("button", { class: "linkbtn", onclick: async () => { await sb.auth.signOut(); state.me = null; state.cfg = null; loginView(); } }, "Sign out"),
+    h("button", { class: "linkbtn", onclick: async () => { stopWatch(); drafts.clearAll(); await sb.auth.signOut(); state.me = null; state.cfg = null; loginView(); } }, "Sign out"),
   ].filter(Boolean));
 }
 
@@ -96,12 +128,16 @@ async function route() {
   if (!state.cur && !["platform", "account"].includes(page)) page = "platform";
   if (page === "send" && !canSend()) page = "history";
   document.onkeydown = null;
+  clearInterval(state.timer);
+  document.body.classList.remove("wall");
   await countQueue().catch(() => {});
   renderNav();
   try {
     if (page === "send") return await sendView();
     if (page === "queue") return await queueView();
     if (page === "history") return parts[1] ? await historyDetail(Number(parts[1])) : await historyView();
+    if (page === "board") return await boardView();
+    if (page === "status") return await statusView();
     if (page === "admin") return await adminView(parts.slice(1));
     if (page === "account") return await accountView();
     if (page === "platform") return await platformView();
@@ -112,6 +148,6 @@ async function route() {
 window.addEventListener("hashchange", () => { if (state.me) route().catch((e) => flash(e.message, "bad")); });
 sb.auth.onAuthStateChange((evt) => {
   if (evt === "PASSWORD_RECOVERY") { needPassword = "reset"; setTimeout(() => passwordView(false), 0); }
-  if (evt === "SIGNED_OUT") { state.me = null; state.cfg = null; }
+  if (evt === "SIGNED_OUT") { state.me = null; state.cfg = null; drafts.clearAll(); }
 });
 boot();

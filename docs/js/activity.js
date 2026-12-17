@@ -1,6 +1,7 @@
 // History (with follow-ups and failure acknowledgement) and the Queue (scheduled + awaiting approval).
 import { sb, state, E, h, q, show, flash, guard, go, tag, enc, ask, invoke, loadConfig, statusKind, nice, when, tz, agency,
-  canSend, canLarge, isAdmin, qs, field } from "./core.js";
+  canSend, canLarge, isAdmin, qs, field, modeTag, allowedModes } from "./core.js";
+import { alertActivity } from "./activitylog.js";
 
 const followTag = (s) => (s.followup ? tag(s.followup === "cancel" ? "CANCEL" : "UPDATE", s.followup === "cancel" ? "bad" : "info") : null);
 
@@ -23,14 +24,14 @@ export async function historyView() {
   let query = sb.from("sends").select("id, created_at, alert_type, sender_name, mode, status, followup, parent_id, ack_at, approved_by, outbox_id, send_messages(subject)")
     .eq("agency_id", state.cur.agency_id).order("id", { ascending: false }).limit(300);
   if (p.get("type")) query = query.eq("alert_type", p.get("type"));
-  if (["live", "test"].includes(p.get("mode"))) query = query.eq("mode", p.get("mode"));
+  if (["live", "training", "test"].includes(p.get("mode"))) query = query.eq("mode", p.get("mode"));
   if (p.get("problems")) query = query.in("status", ["failed", "partial", "no_recipient"]);
   const [rows, banner] = await Promise.all([q(query), failureBanner()]);
   const names = Object.fromEntries(c.types.map((t) => [t.id, t.name]));
   const typeSel = h("select", { "aria-label": "Alert type" }, h("option", { value: "" }, "All alert types"), c.types.map((t) => h("option", { value: t.id }, t.name)));
   typeSel.value = p.get("type") || "";
-  const modeSel = h("select", { "aria-label": "Live or test" }, h("option", { value: "" }, "Live and test"),
-    h("option", { value: "live" }, "Live only"), h("option", { value: "test" }, "Test only"));
+  const modeSel = h("select", { "aria-label": "Mode" }, h("option", { value: "" }, "All modes"),
+    h("option", { value: "live" }, "LIVE only"), h("option", { value: "training" }, "TRAINING only"), h("option", { value: "test" }, "TEST only"));
   modeSel.value = p.get("mode") || "";
   const probSel = h("label", { class: "check" }, h("input", { type: "checkbox", id: "prob", checked: !!p.get("problems") }), "Problems only");
   show(h("div", { class: "stack" }, banner,
@@ -44,7 +45,7 @@ export async function historyView() {
         h("td", { class: "mono nowrap" }, h("a", { href: "#/history/" + r.id }, when(r.created_at))),
         h("td", {}, names[r.alert_type] || r.alert_type, " ", followTag(r), r.outbox_id ? [" ", tag(r.approved_by ? "approved" : "scheduled", "info")] : null),
         h("td", { class: "mono small" }, r.send_messages.map((m) => m.subject).join(" · ")),
-        h("td", {}, r.sender_name), h("td", {}, tag(r.mode.toUpperCase(), r.mode === "test" ? "info" : "")),
+        h("td", {}, r.sender_name), h("td", {}, modeTag(r.mode)),
         h("td", {}, tag(nice(r.status), statusKind(r.status)), r.ack_at ? h("span", { class: "small muted" }, " seen") : null)))
         : h("tr", {}, h("td", { colspan: 6, class: "muted" }, "Nothing sent yet.")))))));
 }
@@ -59,6 +60,7 @@ export async function historyDetail(id) {
     q(sb.from("sends").select("id, created_at, followup, sender_name, status").eq("parent_id", id).order("id")),
     s.parent_id ? q(sb.from("sends").select("id, created_at, alert_type, sender_name").eq("id", s.parent_id).maybeSingle()) : null,
   ]);
+  const act = await alertActivity([s.id, ...kids.map((k) => k.id)]).catch(() => null);
   const alert = c.types.find((t) => t.id === s.alert_type);
   const labels = Object.fromEntries((alert?.fields || []).map((f) => [f.path, f.label]));
   const vals = Object.entries(s.values || {}).filter(([, v]) => E.fmt(v));
@@ -66,12 +68,18 @@ export async function historyDetail(id) {
   const actions = [];
   if (canSend()) {
     if (alert?.status === "active" && !s.followup) actions.push(h("a", { class: "btn small", href: `#/send?from=${s.id}` }, "Use again"));
-    if (s.mode === "live" && s.followup !== "cancel" && alert?.status === "active" && !canceled) {
+    const modeOk = allowedModes().includes(s.mode);
+    if (modeOk && s.followup !== "cancel" && alert?.status === "active" && !canceled) {
       const root = s.followup ? s.parent_id : s.id;
       actions.push(h("a", { class: "btn small", href: `#/send?update=${root}` }, "Send update"));
     }
-    if (s.mode === "live" && s.followup !== "cancel" && !canceled && msgs.some((m) => (m.group_ids || []).length)) {
-      actions.push(h("button", { class: "btn small danger", onclick: () => cancelAlert(s, msgs) }, "Cancel this alert"));
+    if (modeOk && !s.parent_id && !canceled && msgs.some((m) => (m.group_ids || []).length)) {
+      actions.push(h("button", { class: "btn small danger", onclick: () => cancelAlert(s) }, "Cancel this alert"));
+    }
+    if (!s.parent_id && alert?.tracks_incident && !canceled) {
+      actions.push(s.closed_at
+        ? h("button", { class: "btn small", onclick: () => guard(async () => { await q(sb.rpc("reopen_incident", { p_send: s.id })); historyDetail(id); }) }, "Reopen on board")
+        : h("button", { class: "btn small", onclick: () => guard(async () => { await q(sb.rpc("close_incident", { p_send: s.id })); flash("Closed on the incident board."); historyDetail(id); }) }, "Close incident"));
     }
     if (["failed", "partial"].includes(s.status) && s.mode === "live" && !s.ack_at) {
       actions.push(h("button", { class: "btn small", onclick: () => guard(async () => {
@@ -81,7 +89,8 @@ export async function historyDetail(id) {
   }
   show(h("div", { class: "stack" }, h("div", {}, h("a", { href: "#/history" }, "History"), ` / #${s.id}`),
     h("div", { class: "row tight" }, h("h1", { class: "grow" }, alert?.name || s.alert_type, " ", followTag(s)),
-      tag(s.mode.toUpperCase(), s.mode === "test" ? "info" : ""), tag(nice(s.status), statusKind(s.status))),
+      modeTag(s.mode), tag(nice(s.status), statusKind(s.status))),
+    s.closed_at ? h("p", { class: "small muted" }, `Closed on the incident board by ${s.closed_by || "a cancel"} at ${when(s.closed_at)}.`) : null,
     actions.length ? h("div", { class: "toolbar" }, actions) : null,
     s.ack_at ? h("p", { class: "small muted" }, `Problem acknowledged by ${s.ack_by} at ${when(s.ack_at)}.`) : null,
     parent || kids.length ? h("section", { class: "panel thread" }, h("h2", {}, "Thread"),
@@ -100,19 +109,24 @@ export async function historyDetail(id) {
       h("section", { class: "grow stack" }, msgs.map((m) => h("article", { class: "msg" },
         h("div", { class: "msg-h" }, h("div", {}, h("div", { class: "mono" }, m.subject), h("div", { class: "to" }, "To: " + (m.groups || []).join(", "))),
           h("span", {}, m.channel ? tag(m.channel.replace("snpp", "SNPP").replace("+", " + "), "info") : null, " ", tag(nice(m.status), statusKind(m.status)))),
-        h("pre", {}, m.body_text), h("div", { class: "msg-h small muted detail" }, m.detail)))))));
+        h("pre", {}, m.body_text), h("div", { class: "msg-h small muted detail" }, m.detail))))), act));
 
-  async function cancelAlert(sendRow, messages) {
-    const subj = messages.map((m) => h("li", { class: "mono small" }, `${ag.cancel_prefix}${m.subject} → ${(m.groups || []).join(", ")}`));
-    const n = await ask({ title: "Send a cancel?", ok: "Send cancel", danger: true,
-      body: [h("p", {}, "Every group that got this alert gets the same message again, with the subject starting ", h("b", {}, ag.cancel_prefix.trim()), "."),
-        h("ul", { class: "confirm-list" }, subj)], input: { label: "Note (optional, e.g. why it's canceled)", multiline: true } });
-    if (n === false) return;
-    const r = await invoke({ action: "cancel_alert", parent_id: sendRow.id, note: String(n).trim(), confirm: true, client_key: crypto.randomUUID() });
-    if (r.error) return flash(r.error, "bad");
-    flash(r.status === "sent" ? "Cancel sent." : `Cancel ${r.status}. Check the details.`, r.status === "sent" ? "ok" : "bad");
-    go("#/history/" + r.send_id);
-  }
+}
+
+/** Send CANCELED: to every group the original alert reached. Used by History and the incident board. */
+export async function cancelAlert(sendRow, after) {
+  const ag = agency();
+  const messages = await q(sb.from("send_messages").select("subject, groups").eq("send_id", sendRow.id).order("id"));
+  const subj = messages.map((m) => h("li", { class: "mono small" }, `${ag.cancel_prefix}${m.subject} → ${(m.groups || []).join(", ")}`));
+  const n = await ask({ title: "Send a cancel?", ok: "Send cancel", danger: true,
+    body: [h("p", {}, "Every group that got this alert gets the same message again, with the subject starting ", h("b", {}, ag.cancel_prefix.trim()), ". ",
+      sendRow.mode !== "live" ? ["It goes out in ", modeTag(sendRow.mode), " mode, like the original."] : null),
+      h("ul", { class: "confirm-list" }, subj)], input: { label: "Note (optional, e.g. why it's canceled)", multiline: true } });
+  if (n === false) return;
+  const r = await invoke({ action: "cancel_alert", parent_id: sendRow.id, note: String(n).trim(), confirm: true, client_key: crypto.randomUUID() });
+  if (r.error) return flash(r.error, "bad");
+  flash(r.status === "sent" || r.status === "skipped" ? "Cancel sent." : `Cancel ${r.status}. Check the details.`, r.status === "failed" || r.status === "partial" ? "bad" : "ok");
+  if (after) after(r); else go("#/history/" + r.send_id);
 }
 
 // ------------------------------------------------------------------ queue
@@ -131,7 +145,8 @@ export async function queueView() {
     flash(out.results ? `Sent: ${out.status}.` : msg, out.status && out.status !== "sent" && out.results ? "bad" : "ok");
     queueView();
   };
-  const what = (r) => h("td", {}, h("div", {}, names[r.alert_type] || r.alert_type, " ", r.followup ? tag(r.followup.toUpperCase(), "info") : null),
+  const what = (r) => h("td", {}, h("div", {}, names[r.alert_type] || r.alert_type, " ", r.followup ? tag(r.followup.toUpperCase(), "info") : null,
+    r.mode !== "live" ? [" ", modeTag(r.mode)] : null),
     h("div", { class: "small muted mono" }, r.summary || ""));
   const groupsCell = (r) => h("td", { class: "mono" }, r.group_count ?? "");
   const time = (r) => h("td", { class: "mono nowrap" }, r.send_at ? when(r.send_at) : "as soon as approved");

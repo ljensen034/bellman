@@ -320,3 +320,75 @@ export function lintTemplate(before, after, knownFields = []) {
 export function pageText(message, subjectFirstLine = true) {
   return subjectFirstLine ? `${message.subject}\n${message.text}` : message.text;
 }
+
+// ------------------------------------------------------------------ CAD paste
+const labelKey = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+/**
+ * Fill an alert form from text copied out of CAD. Each field is matched by its CAD labels
+ * (field.cad_labels: ["LOC", "LOCATION"], or a /regex/ whose first group is the value), its form
+ * label, or the last part of its name, against lines shaped "LABEL: value" or "LABEL = value".
+ * Dropdowns and checkboxes only take values from their pick lists.
+ * Returns { values, filled: [{field, label, value}], skipped: [{field, label, value, why}] }.
+ */
+export function parseCad(text, alert, lists = {}) {
+  const lines = String(text || "").replace(/\r/g, "").split("\n");
+  const pairs = [];
+  for (const line of lines) {
+    const m = /^\s*([A-Za-z][A-Za-z0-9 #/().&_-]{0,40}?)\s*[:=]\s*(.*?)\s*$/.exec(line);
+    if (m && m[2]) pairs.push([labelKey(m[1]), m[2]]);
+  }
+  const values = {}, filled = [], skipped = [];
+  for (const f of alert.fields || []) {
+    const cands = [...(f.cad_labels || []), f.label, f.path.split(".").pop()];
+    let raw = null;
+    for (const c of cands) {
+      const re = /^\/(.+)\/([a-z]*)$/.exec(String(c).trim());
+      if (re) {
+        try { const hit = new RegExp(re[1], re[2].includes("i") ? re[2] : re[2] + "i").exec(text); if (hit) { raw = (hit[1] ?? hit[0]).trim(); break; } }
+        catch (_) { /* a bad pattern is ignored */ }
+        continue;
+      }
+      const k = labelKey(c);
+      const p = k && pairs.find(([lk]) => lk === k);
+      if (p) { raw = p[1]; break; }
+    }
+    if (raw === null || raw === "") continue;
+    const opts = f.list ? lists[f.list] || [] : [];
+    const pick = (v) => opts.find((o) => matchKey(o) === matchKey(v));
+    if (f.widget === "checkbox") {
+      const yes = /^(y|yes|true|x|1)$/i.test(raw), no = /^(n|no|false|0)$/i.test(raw);
+      if (yes || no) { values[f.path] = yes ? "YES" : "NO"; filled.push({ field: f.path, label: f.label, value: values[f.path] }); }
+      else skipped.push({ field: f.path, label: f.label, value: raw, why: "not yes or no" });
+    } else if (f.widget === "multi") {
+      const parts = raw.split(/[,;/]+|\s{2,}/).map((x) => x.trim()).filter(Boolean);
+      const words = parts.length > 1 ? parts : raw.split(/\s+/);
+      const got = [...new Set(words.map(pick).filter(Boolean))];
+      const missed = words.filter((w) => !pick(w));
+      if (got.length) { values[f.path] = got; filled.push({ field: f.path, label: f.label, value: got.join(", ") }); }
+      if (missed.length) skipped.push({ field: f.path, label: f.label, value: missed.join(", "), why: "not in the pick list" });
+    } else if (f.widget === "select") {
+      const o = pick(raw);
+      if (o) { values[f.path] = o; filled.push({ field: f.path, label: f.label, value: o }); }
+      else skipped.push({ field: f.path, label: f.label, value: raw, why: "not in the pick list" });
+    } else {
+      values[f.path] = f.strict && opts.length ? pick(raw) || raw : raw;
+      filled.push({ field: f.path, label: f.label, value: values[f.path] });
+    }
+  }
+  return { values, filled, skipped };
+}
+
+/** Same rule as the server: a repeat of the key fields (or of every value) in the same mode. */
+export function findDuplicate(alert, values, recent) {
+  const key = (v) => matchKey(fmt(v ?? ""));
+  const mine = cleanValues(alert, values || {});
+  const fields = Array.isArray(alert.dedupe_fields) ? alert.dedupe_fields : [];
+  if (fields.length) {
+    if (!fields.some((f) => key(mine[f]))) return null;
+    return recent.find((r) => fields.every((f) => key(cleanValues(alert, r.values || {})[f]) === key(mine[f]))) || null;
+  }
+  const sig = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, key(o[k])]));
+  const s = sig(mine);
+  return recent.find((r) => sig(cleanValues(alert, r.values || {})) === s) || null;
+}

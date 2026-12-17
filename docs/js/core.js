@@ -1,5 +1,13 @@
 // Bellman — shared state and helpers for the web app.
 // All page content is built with DOM nodes and textContent: never HTML strings from data.
+
+// Refuse to run inside someone else's page (clickjacking). GitHub Pages can't send the
+// frame-ancestors header, so this is enforced here, before anything else loads.
+if (window.top !== window.self) {
+  document.documentElement.textContent = "Bellman does not run inside another page.";
+  try { window.top.location = window.location.href; } catch (_) { /* sandboxed frame: stay blank */ }
+  throw new Error("framed");
+}
 import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 import * as E from "./engine.js";
@@ -61,6 +69,31 @@ export const canSend = () => role() === "admin" || role() === "dispatcher";
 export const canLarge = () => isAdmin() || !!state.cur?.can_send_large;
 export const canSchedule = () => isAdmin() || (role() === "dispatcher" && !!state.cur?.can_schedule);
 export const sender = () => state.cur?.sender || null;
+export const canCad = () => isAdmin() || !!state.cur?.can_cad_import;
+
+// ------------------------------------------------------------------ LIVE / TRAINING / TEST
+// live = real groups · training = the agency's Active911 test group only · test = nothing is sent.
+// Each person picks a mode per agency; the agency or an admin can lock someone to TRAINING or TEST.
+export const MODES = {
+  live: { label: "LIVE", note: "Alerts go to the real groups." },
+  training: { label: "TRAINING", note: "TRAINING MODE: every alert goes only to the Active911 test group." },
+  test: { label: "TEST", note: "TEST MODE: nothing is sent. Alerts are rendered and recorded only." },
+};
+export function modeLock() {
+  const locks = [agency()?.mode_lock, state.cur?.mode_lock];
+  return locks.includes("test") ? "test" : locks.includes("training") ? "training" : null;
+}
+export function allowedModes() {
+  const lock = modeLock();
+  return lock === "test" ? ["test"] : lock === "training" ? ["training", "test"] : ["live", "training", "test"];
+}
+export function mode() {
+  const saved = prefs.get("mode:" + state.cur?.agency_id);
+  const ok = allowedModes();
+  return ok.includes(saved) ? saved : ok[0];
+}
+export function setMode(m) { prefs.set("mode:" + state.cur?.agency_id, m); }
+export const modeTag = (m) => h("span", { class: "tag mode-" + m }, MODES[m]?.label || m);
 
 export async function invoke(body) {
   const { data, error } = await sb.functions.invoke("alerts", { body: { agency_id: state.cur?.agency_id, ...body } });
@@ -121,6 +154,7 @@ export const drafts = {
   set(type, v) { try { localStorage.setItem(draftKey(type), JSON.stringify(v)); } catch (_) { /* storage off */ } },
   clear(type) { try { localStorage.removeItem(draftKey(type)); } catch (_) { /* storage off */ } },
 };
+drafts.clearAll = () => { try { Object.keys(localStorage).filter((k) => k.startsWith("draft:")).forEach((k) => localStorage.removeItem(k)); } catch (_) { /* storage off */ } };
 export const prefs = {
   get(k, d = null) { try { return localStorage.getItem("pref:" + k) ?? d; } catch (_) { return d; } },
   set(k, v) { try { localStorage.setItem("pref:" + k, v); } catch (_) { /* storage off */ } },

@@ -2,9 +2,10 @@
 // recipient groups, templates (live preview + Active911 label check), pick lists, senders, users and invites, audit.
 import { sb, state, E, h, $, q, show, flash, guard, go, tag, enc, field, checkbox, ask, invoke, loadConfig, isAdmin, when, tz,
   agency, statusKind, nice, qs } from "./core.js";
+import { activityPage } from "./activitylog.js";
 
 const TABS = [["", "Overview"], ["agency", "Agency"], ["delivery", "Delivery"], ["types", "Alert types"], ["rules", "Routing rules"],
-  ["groups", "Recipient groups"], ["templates", "Templates"], ["lists", "Pick lists"], ["senders", "Senders"], ["users", "Users"], ["audit", "Audit log"]];
+  ["groups", "Recipient groups"], ["templates", "Templates"], ["lists", "Pick lists"], ["senders", "Senders"], ["users", "Users"], ["activity", "Activity log"]];
 const WIDGETS = [["text", "Text"], ["textarea", "Long text"], ["select", "Dropdown"], ["multi", "Checkboxes (several)"], ["checkbox", "Yes / no"], ["date", "Date"]];
 const condText = (w) => (w || []).map((c) => `${c.field} ${"equals" in c ? "=" : "!="} ${c.equals ?? c.not_equals}`).join("\n");
 function parseConds(text) {
@@ -65,6 +66,9 @@ export async function adminView(parts) {
     const up = i("up", ag.update_prefix), cx = i("cx", ag.cancel_prefix);
     const femails = h("textarea", { id: "femails", rows: 3, placeholder: "one address per line" }); femails.value = (secrets.failure_emails || []).join("\n");
     const fpid = i("fpid", secrets.failure_pager_id || "", { class: "mono", placeholder: "optional Pager ID of a supervisors' Active911 group" });
+    const sms = h("textarea", { id: "sms", rows: 3, placeholder: "one phone number per line, e.g. (310) 555-0100" }); sms.value = (secrets.sms_numbers || []).join("\n");
+    const dupw = i("dupw", ag.duplicate_window_minutes ?? 15, { type: "number", min: 0, max: 1440 });
+    const inch = i("inch", ag.incident_hours ?? 24, { type: "number", min: 1, max: 720 });
     const save = h("button", { class: "btn primary" }, "Save");
     return page("Agency settings", h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
       const emails = femails.value.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean);
@@ -72,10 +76,18 @@ export async function adminView(parts) {
       let p = fpid.value.trim(); if (p.includes("@")) p = p.split("@")[0];
       if (p && !/^[A-Za-z0-9._-]+$/.test(p)) throw new Error("A Pager ID is letters, numbers, dots, dashes and underscores only.");
       if (!up.value.trim() || !cx.value.trim()) throw new Error("Update and cancel prefixes can't be blank.");
+      const phones = sms.value.split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean).map((x) => {
+        const d = x.replace(/[^\d]/g, "");
+        const n = x.startsWith("+") && d.length >= 8 ? "+" + d : d.length === 10 ? "+1" + d : d.length === 11 && d[0] === "1" ? "+" + d : null;
+        if (!n) throw new Error(`"${x}" isn't a phone number.`);
+        return n;
+      });
+      if (phones.length > 10) throw new Error("Keep the text-message list to 10 people or fewer.");
       await q(sb.from("agencies").update({ name: name.value.trim(), mail_from_name: from.value.trim() || null, time_zone: zone.value,
+        duplicate_window_minutes: Math.min(Math.max(Number(dupw.value) || 0, 0), 1440), incident_hours: Math.min(Math.max(Number(inch.value) || 24, 1), 720),
         mfa_required: $("mfa").checked, allowed_domains: doms.value.split(/[\s,;]+/).filter(Boolean), large_send_threshold: Number(thr.value) || 0,
         missed_after_minutes: Math.min(Math.max(Number(miss.value) || 15, 1), 1440), update_prefix: up.value, cancel_prefix: cx.value }).eq("id", A));
-      await q(sb.from("agency_secrets").upsert({ agency_id: A, failure_emails: emails, failure_pager_id: p || null }));
+      await q(sb.from("agency_secrets").upsert({ agency_id: A, failure_emails: emails, failure_pager_id: p || null, sms_numbers: phones }));
       flash("Agency settings saved."); await reloadAgency();
     }, save); } },
     h("section", { class: "panel grid2" }, h("h2", { class: "wide" }, "Agency"), field("Name", name), field("Name on the email From line", from),
@@ -84,6 +96,8 @@ export async function adminView(parts) {
     h("section", { class: "panel grid2" }, h("h2", { class: "wide" }, "Safety"),
       field("Large send: alerts that page this many groups or more need approval or a typed confirmation (0 = off)", thr),
       field("Skip a scheduled alert that is more than this many minutes late", miss),
+      field("Warn about a possible duplicate when the same alert is sent again within this many minutes (0 = off)", dupw),
+      field("Incident board: show incidents from the last this many hours", inch),
       h("p", { class: "small muted wide" }, "Who may send or approve large alerts is set per person under Users.")),
     h("section", { class: "panel grid2" }, h("h2", { class: "wide" }, "Follow-ups"),
       field("Update subject starts with", up), field("Cancel subject starts with", cx),
@@ -91,6 +105,7 @@ export async function adminView(parts) {
     h("section", { class: "panel grid2" }, h("h2", { class: "wide" }, "When an alert fails"),
       field("Email these people when any live or scheduled alert doesn't fully send (the sender is always told)", femails, true),
       field("Also page this Active911 group", fpid, true),
+      field("Last resort: text these people the alert itself when it reaches none of its groups by email or SNPP (needs Twilio, see Delivery)", sms, true),
       h("p", { class: "small muted wide" }, "Use Admin › Delivery › Send a test failure alert to check it.")),
     h("div", {}, save)));
   }
@@ -105,6 +120,9 @@ export async function adminView(parts) {
        ["snpp", "SNPP page only"], ["snpp_then_email", "SNPP page, and email any group whose page fails"], ["both", "Both email and SNPP page every time"]]
         .map(([v, l]) => h("option", { value: v }, l)));
     method.value = ag.delivery_method;
+    const lock = h("select", { id: "lock" }, [["", "Normal — LIVE, TRAINING and TEST allowed"], ["training", "TRAINING only — everything goes to the test group"],
+      ["test", "TEST only — nothing is sent"]].map(([v, l]) => h("option", { value: v }, l)));
+    lock.value = ag.mode_lock || "";
     const save = h("button", { class: "btn primary" }, "Save");
     const btn = (label, fn, cls = "btn") => { const b = h("button", { type: "button", class: cls, onclick: () => guard(() => fn(b), b) }, label); return b; };
     const out = h("div", { class: "hidden" });
@@ -115,6 +133,7 @@ export async function adminView(parts) {
         status.error ? h("div", { class: "alert-bad" }, "Couldn't reach the alerts function: " + status.error) : h("div", { class: "kv" },
           h("div", {}, "Email"), h("div", {}, em.ok ? `${em.provider} · from ${em.from}` : tag("not set up: " + (em.missing || []).join(", "), "warn")),
           h("div", {}, "SNPP"), h("div", { class: "mono" }, sn.via === "relay" ? `relay ${sn.relay}` + (sn.ok ? "" : " (secret missing)") : `${sn.host}:${sn.port} direct`),
+          h("div", {}, "Text messages"), h("div", {}, status.sms?.ok ? `Twilio · ${status.sms.numbers} number(s) on the agency list` : tag("not set up" + (status.sms?.missing?.length ? ": " + status.sms.missing.join(", ") : ""), "warn")),
           h("div", {}, "Scheduler"), h("div", {}, status.cron ? (status.overdue ? tag(`${status.overdue} overdue`, "bad") : "ok") : tag("CRON_SECRET not set", "warn")),
           h("div", {}, "Dry run"), h("div", {}, status.dry_run ? tag("ON — nothing is delivered", "warn") : "off")),
         h("p", { class: "small muted" }, "Provider keys, the SNPP relay and the scheduler secret are server secrets shared by all agencies (see the setup guide)."),
@@ -122,18 +141,19 @@ export async function adminView(parts) {
           btn("Check SNPP connection", async () => { const r = await invoke({ action: "probe_snpp" }); say(!r.error && r.ok, r.error || (r.ok ? "Reached Active911: " : "Can't reach SNPP: ") + (r.detail || "")); }),
           btn("Test email to test group", async () => { const r = await invoke({ action: "test_page", channel: "email" }); say(!r.error && r.ok, r.error || r.detail); }, "btn testbtn"),
           btn("Test SNPP page to test group", async () => { const r = await invoke({ action: "test_page", channel: "snpp" }); say(!r.error && r.ok, r.error || r.detail); }, "btn testbtn"),
-          btn("Send a test failure alert", async () => { const r = await invoke({ action: "test_failure" }); say(!r.error && r.ok, r.error || r.detail); })),
+          btn("Send a test failure alert", async () => { const r = await invoke({ action: "test_failure" }); say(!r.error && r.ok, r.error || r.detail); }),
+          btn("Send test text messages", async () => { const r = await invoke({ action: "test_sms" }); say(!r.error && r.ok, r.error || r.detail); })),
         out),
       h("section", { class: "panel grow" }, h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
         let v = pid.value.trim(); if (v.includes("@")) v = v.split("@")[0];
         if (v && !/^[A-Za-z0-9._-]+$/.test(v)) throw new Error("A Pager ID is letters, numbers, dots, dashes and underscores only.");
-        await q(sb.from("agencies").update({ delivery_method: method.value, force_test_mode: $("force").checked, subject_first_line: $("subj1").checked }).eq("id", A));
+        await q(sb.from("agencies").update({ delivery_method: method.value, mode_lock: lock.value || null, subject_first_line: $("subj1").checked }).eq("id", A));
         await q(sb.from("agency_secrets").upsert({ agency_id: A, test_pager_id: v || null }));
         flash("Delivery settings saved."); await reloadAgency();
       }, save); } }, h("h2", {}, "Settings"),
         field("Active911 groups are reached by", method, false, "Email-only recipients (people) are always emailed."),
         field("Active911 test group Pager ID (or its alert email address)", pid),
-        checkbox("force", "Test mode: send every alert to the test group only", ag.force_test_mode),
+        field("Agency mode", lock, false, "Locks everyone in the agency. Each person can still pick TRAINING or TEST themselves."),
         checkbox("subj1", "SNPP pages: put the subject on the first line", ag.subject_first_line),
         h("div", {}, save)))));
   }
@@ -166,6 +186,8 @@ export async function adminView(parts) {
     const status = h("select", { id: "status" }, ["active", "needs_template", "retired"].map((s) => h("option", { value: s }, nice(s))));
     status.value = t.status;
     const key = h("input", { id: "key", value: t.shortcut || "", type: "number", min: 1, max: 9 });
+    const dedupe = h("select", { id: "dedupe", multiple: true, size: 5 }, t.fields.map((f) =>
+      h("option", { value: f.path, selected: (t.dedupe_fields || []).includes(f.path) }, f.label)));
     let rows = t.fields.map((f) => ({ ...f, _old: true }));
     const body = h("tbody", {});
     const listOpts = [["", "—"], ...c.listRows.map((L) => [L.id, L.name])];
@@ -187,6 +209,9 @@ export async function adminView(parts) {
           h("td", { class: "center" }, h("input", { type: "checkbox", checked: !!f.required, "aria-label": "Required", onchange: set("required") })),
           h("td", { class: "center" }, h("input", { type: "checkbox", checked: !!f.strict, "aria-label": "Only list values", onchange: set("strict") })),
           h("td", {}, showField, showIn),
+          h("td", {}, h("input", { "aria-label": "CAD labels", placeholder: "LOC, LOCATION", value: (f.cad_labels || []).join(", "),
+            title: "Labels in pasted CAD text that fill this field. A /pattern/ uses its first group.",
+            oninput: (e) => { f.cad_labels = e.target.value.split(/,(?![^/]*\/)/).map((x) => x.trim()).filter(Boolean); } })),
           h("td", { class: "nowrap" },
             h("button", { type: "button", class: "btn small", "aria-label": "Move up", disabled: i === 0, onclick: () => { [rows[i - 1], rows[i]] = [rows[i], rows[i - 1]]; draw(); } }, "↑"),
             h("button", { type: "button", class: "btn small", "aria-label": "Move down", disabled: i === rows.length - 1, onclick: () => { [rows[i + 1], rows[i]] = [rows[i], rows[i + 1]]; draw(); } }, "↓"),
@@ -210,21 +235,25 @@ export async function adminView(parts) {
         if (f.required) out.required = true;
         if (f.strict) out.strict = true;
         if (f.show_if?.field && f.show_if.in?.length) out.show_if = { field: f.show_if.field, in: f.show_if.in };
+        if (f.cad_labels?.length) out.cad_labels = f.cad_labels;
         return out;
       });
       const sc = Number(key.value);
       if (sc && c.types.some((x) => x.id !== t.id && x.shortcut === sc)) throw new Error(`F${sc} is already used by another alert type.`);
       if (status.value === "active" && !rules.some((r) => r.active)) throw new Error("Add a routing rule before making it active.");
       await q(sb.from("alert_types").update({ name: name.value.trim(), category: cat.value.trim() || null, status: status.value,
-        shortcut: sc >= 1 && sc <= 9 ? sc : null, fields }).eq("agency_id", A).eq("id", t.id));
+        shortcut: sc >= 1 && sc <= 9 ? sc : null, fields, tracks_incident: $("trk").checked,
+        dedupe_fields: [...dedupe.selectedOptions].map((o) => o.value).filter((p) => paths.has(p)) }).eq("agency_id", A).eq("id", t.id));
       flash("Saved."); adminView(["types", t.id]);
     }, save); } },
       h("section", { class: "panel grid2" }, field("Name", name), field("Category (groups the list on the Send page)", cat), field("Status", status),
-        field("Shortcut key (1–9 = F1–F9, blank for none)", key)),
+        field("Shortcut key (1–9 = F1–F9, blank for none)", key),
+        h("div", {}, checkbox("trk", "Show on the incident board (updates, cancel and close)", t.tracks_incident)),
+        field("Duplicate check: the same values in these fields means a repeat (Ctrl/Cmd-click; none = every field)", dedupe)),
       h("section", { class: "panel tablebox stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "Form fields"),
         h("button", { type: "button", class: "btn small", onclick: () => { rows.push({ path: prefix + ".", label: "", widget: "text" }); draw(); } }, "+ Add field")),
         h("p", { class: "small muted" }, "Templates use a field as {{FIELD NAME}}. Names can't change after saving, because templates and rules refer to them."),
-        h("table", { class: "fieldtable" }, h("thead", {}, h("tr", {}, ["Label", "Field name", "Input", "Pick list", "Required", "List only", "Shown when", ""].map((x) => h("th", {}, x)))), body)),
+        h("table", { class: "fieldtable" }, h("thead", {}, h("tr", {}, ["Label", "Field name", "Input", "Pick list", "Required", "List only", "Shown when", "CAD labels", ""].map((x) => h("th", {}, x)))), body)),
       h("div", {}, save)),
     h("section", { class: "panel tablebox stack" }, h("div", { class: "row tight" }, h("h2", { class: "grow" }, "Routing rules"),
       h("a", { class: "btn small", href: `#/admin/rules/new?type=${enc(t.id)}` }, "+ Add rule")),
@@ -429,12 +458,14 @@ export async function adminView(parts) {
     const inv = h("button", { class: "btn primary" }, "Send invite");
     const roleSel = (v) => { const s = h("select", { "aria-label": "Role" }, ["dispatcher", "admin", "viewer"].map((r) => h("option", { value: r }, r))); s.value = v; return s; };
     return page("Users", h("form", { class: "panel stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
-      const r = await invoke({ action: "invite", email: em.value.trim(), role: rl.value, can_send_large: $("inv-large").checked, can_schedule: $("inv-sched").checked });
+      const r = await invoke({ action: "invite", email: em.value.trim(), role: rl.value, can_send_large: $("inv-large").checked, can_schedule: $("inv-sched").checked,
+        can_cad_import: $("inv-cad").checked });
       if (r.error) throw new Error(r.error);
       flash(r.message); adminView(["users"]);
     }, inv); } }, h("h2", {}, "Invite someone"),
       h("div", { class: "grid2" }, field("Email", em), field("Role", rl),
-        checkbox("inv-large", "Can send and approve large alerts", false), checkbox("inv-sched", "Can schedule alerts", true)),
+        checkbox("inv-large", "Can send and approve large alerts", false), checkbox("inv-sched", "Can schedule alerts", true),
+        checkbox("inv-cad", "Can paste incident text from CAD", false)),
       h("div", {}, inv), h("p", { class: "small muted" }, "They get an email with a link to set a password" + (ag.mfa_required ? " and an authenticator app." : "."))),
     invites.length ? h("section", { class: "panel stack" }, h("h2", {}, "Invited, not signed up yet"), h("table", {}, h("tbody", {}, invites.map((i) => h("tr", {},
       h("td", {}, i.email), h("td", {}, i.role), h("td", { class: "small muted" }, "invited " + when(i.created_at) + " by " + (i.invited_by || "")),
@@ -449,6 +480,9 @@ export async function adminView(parts) {
       sel.value = u.sender_id || "";
       const role = roleSel(u.role);
       const large = h("input", { type: "checkbox", checked: u.can_send_large }), sched = h("input", { type: "checkbox", checked: u.can_schedule });
+      const cad = h("input", { type: "checkbox", checked: u.can_cad_import });
+      const lockSel = h("select", { "aria-label": "Mode lock" }, [["", "Any mode"], ["training", "TRAINING only"], ["test", "TEST only"]].map(([v, l]) => h("option", { value: v }, l)));
+      lockSel.value = u.mode_lock || "";
       const on = h("input", { type: "checkbox", checked: u.active });
       const b = h("button", { class: "btn small" }, "Save");
       const rm = h("button", { type: "button", class: "btn small danger", onclick: async () => {
@@ -458,21 +492,17 @@ export async function adminView(parts) {
       return h("form", { class: "user-form", onsubmit: (e) => { e.preventDefault(); guard(async () => {
         if (u.user_id === state.me.user.id && role.value !== "admin") throw new Error("You can't remove your own admin role.");
         await q(sb.from("memberships").update({ role: role.value, sender_id: sel.value ? Number(sel.value) : null, active: on.checked,
-          can_send_large: large.checked, can_schedule: sched.checked }).eq("agency_id", A).eq("user_id", u.user_id));
+          can_send_large: large.checked, can_schedule: sched.checked, can_cad_import: cad.checked, mode_lock: lockSel.value || null }).eq("agency_id", A).eq("user_id", u.user_id));
         flash("Saved " + u.email + ".");
       }, b); } }, h("div", {}, h("b", {}, u.email), h("div", { class: "small muted" }, "since " + new Date(u.created_at).toLocaleDateString())),
-        sel, role, h("label", { class: "check small" }, large, "Large sends"), h("label", { class: "check small" }, sched, "Schedule"),
+        sel, role, lockSel, h("label", { class: "check small" }, large, "Large sends"), h("label", { class: "check small" }, sched, "Schedule"),
+        h("label", { class: "check small" }, cad, "CAD paste"),
         h("label", { class: "check small" }, on, "Active"), h("div", { class: "nowrap" }, b, " ", u.user_id === state.me.user.id ? null : rm));
     })));
   }
 
-  // ---------------------------------------------------------------- audit
-  if (sec === "audit") {
-    const rows = await q(sb.from("audit").select("*").eq("agency_id", A).order("id", { ascending: false }).limit(300));
-    return page("Audit log", h("section", { class: "panel tablebox" }, h("table", {}, h("thead", {}, h("tr", {}, ["Time", "User", "Table", "Change", "Row"].map((x) => h("th", {}, x)))),
-      h("tbody", {}, rows.map((r) => h("tr", {}, h("td", { class: "mono small nowrap" }, when(r.at)), h("td", {}, r.user_email || "setup"),
-        h("td", {}, r.tbl), h("td", {}, r.op.toLowerCase()), h("td", { class: "mono small" }, r.row_id)))))));
-  }
+  // ---------------------------------------------------------------- activity log
+  if (sec === "activity" || sec === "audit") return activityPage(page);
   show(h("p", {}, "Not found."));
 }
 
