@@ -3,6 +3,7 @@
 import { sb, state, E, h, $, q, show, flash, guard, go, tag, enc, field, checkbox, ask, invoke, loadConfig, isAdmin, when, tz,
   agency, statusKind, nice, qs } from "./core.js";
 import { activityPage } from "./activitylog.js";
+import { testAlarm } from "./alarm.js";
 
 const TABS = [["", "Overview"], ["agency", "Agency"], ["delivery", "Delivery"], ["types", "Alert types"], ["rules", "Routing rules"],
   ["groups", "Recipient groups"], ["templates", "Templates"], ["lists", "Pick lists"], ["senders", "Senders"], ["users", "Users"], ["activity", "Activity log"]];
@@ -128,6 +129,7 @@ export async function adminView(parts) {
     const out = h("div", { class: "hidden" });
     const say = (ok, text) => { out.className = ok ? "flash" : "alert-bad"; out.textContent = text; };
     const em = status.email || {}, sn = status.snpp || {};
+    const platformPanels = state.me.profile.platform_admin ? await deliverySettingsPanels() : null;
     return page("Delivery", h("div", { class: "row" },
       h("section", { class: "panel grow stack" }, h("h2", {}, "How alerts are sent"),
         status.error ? h("div", { class: "alert-bad" }, "Couldn't reach the alerts function: " + status.error) : h("div", { class: "kv" },
@@ -142,7 +144,8 @@ export async function adminView(parts) {
           btn("Test email to test group", async () => { const r = await invoke({ action: "test_page", channel: "email" }); say(!r.error && r.ok, r.error || r.detail); }, "btn testbtn"),
           btn("Test SNPP page to test group", async () => { const r = await invoke({ action: "test_page", channel: "snpp" }); say(!r.error && r.ok, r.error || r.detail); }, "btn testbtn"),
           btn("Send a test failure alert", async () => { const r = await invoke({ action: "test_failure" }); say(!r.error && r.ok, r.error || r.detail); }),
-          btn("Send test text messages", async () => { const r = await invoke({ action: "test_sms" }); say(!r.error && r.ok, r.error || r.detail); })),
+          btn("Send test text messages", async () => { const r = await invoke({ action: "test_sms" }); say(!r.error && r.ok, r.error || r.detail); }),
+          h("button", { type: "button", class: "btn", onclick: () => testAlarm() }, "Sound the failure alarm (drill)")),
         out),
       h("section", { class: "panel grow" }, h("form", { class: "stack", onsubmit: (e) => { e.preventDefault(); guard(async () => {
         let v = pid.value.trim(); if (v.includes("@")) v = v.split("@")[0];
@@ -155,7 +158,8 @@ export async function adminView(parts) {
         field("Active911 test group Pager ID (or its alert email address)", pid),
         field("Agency mode", lock, false, "Locks everyone in the agency. Each person can still pick TRAINING or TEST themselves."),
         checkbox("subj1", "SNPP pages: put the subject on the first line", ag.subject_first_line),
-        h("div", {}, save)))));
+        h("div", {}, save)))),
+      platformPanels);
   }
 
   // ---------------------------------------------------------------- alert types
@@ -578,4 +582,78 @@ async function templateEditor(c, id, page, typeName) {
         h("p", { class: "small" }, h("a", { href: "#/admin/rules?type=" + enc(k) }, k === "__shared__" ? "Shared incident rules" : typeName[k] || k),
           ` · ${rs.length} rule${rs.length > 1 ? "s" : ""}`)) : h("p", { class: "small muted" }, "No rules use this template yet."))),
   h("div", {}, save)));
+}
+
+// ------------------------------------------------------------------ platform delivery settings
+// Shown to the platform admin only. Values save server-side; saved keys are never shown back in
+// full, and a blank secret field keeps what's already saved.
+async function deliverySettingsPanels() {
+  const d = await invoke({ action: "delivery_get" });
+  if (d.error) return h("div", { class: "alert-bad" }, "Couldn't load the delivery settings: " + d.error);
+  const src = (k) => (d.sources?.[k] === "app" ? "saved here" : d.sources?.[k] === "secret" ? "from a function secret" : "not set");
+  const out = h("div", { class: "hidden" });
+  const say = (ok, text) => { out.className = ok ? "flash" : "alert-bad"; out.textContent = text; };
+  const F = {};
+  const inp = (key, label, attrs = {}, help = null) => {
+    const el = h("input", { id: "ds-" + key, autocomplete: "off", spellcheck: "false", ...attrs });
+    F[key] = el;
+    return field(label + " — " + src(key), el, attrs.wide, help);
+  };
+  const secret = (key, label, placeholder) => inp(key, label, { type: "password", class: "mono", placeholder:
+    d.sources?.[key] ? "saved — leave blank to keep it" : placeholder }, null);
+
+  const provider = h("select", { id: "ds-provider" }, ["resend", "sendgrid", "smtp"].map((v) => h("option", { value: v }, v)));
+  provider.value = ["resend", "sendgrid", "smtp"].includes(d.email.provider) ? d.email.provider : "resend";
+  F.EMAIL_PROVIDER = provider;
+  const smtpBox = h("div", { class: "grid2 wide" },
+    inp("SMTP_HOST", "SMTP server", { value: d.email.smtp.host || "" }),
+    inp("SMTP_PORT", "Port (465 TLS, 587 STARTTLS)", { value: d.email.smtp.port || "" }),
+    inp("SMTP_USER", "User name", { value: d.email.smtp.user || "" }),
+    secret("SMTP_PASS", "Password", "the mailbox or relay password"));
+  const showSmtp = () => smtpBox.classList.toggle("hidden", provider.value !== "smtp");
+  provider.onchange = showSmtp;
+  showSmtp();
+
+  const saveBtn = (keys, label = "Save") => {
+    const b = h("button", { type: "button", class: "btn primary" }, label);
+    b.onclick = () => guard(async () => {
+      const values = {};
+      for (const k of keys) values[k] = F[k].value;
+      const r = await invoke({ action: "delivery_set", values });
+      if (r.error) throw new Error(r.error);
+      say(true, r.message + " It applies to the next alert sent. Use the test buttons above to check it.");
+      for (const k of keys) if (F[k].type === "password") F[k].value = "";
+    }, b);
+    return b;
+  };
+
+  return h("div", { class: "stack" },
+    h("h2", {}, "Platform delivery settings"),
+    h("p", { class: "muted small" }, "Only you (the platform admin) see this section. These settings are shared by every agency, are stored server-side, and win over the matching function secrets. Saved keys are shown masked and can't be read back."),
+    out,
+    h("section", { class: "panel grid2" }, h("h3", { class: "wide" }, "Email"),
+      field("Provider — " + src("EMAIL_PROVIDER"), provider),
+      inp("MAIL_FROM", "From address (verified with the provider)", { type: "email", value: d.email.from || "" }),
+      inp("MAIL_FROM_NAME", "From name when an agency has none", { value: d.email.from_name || "" }),
+      secret("RESEND_API_KEY", "Resend API key" + (d.email.resend_key ? " (" + d.email.resend_key + ")" : ""), "re_…"),
+      secret("SENDGRID_API_KEY", "SendGrid API key" + (d.email.sendgrid_key ? " (" + d.email.sendgrid_key + ")" : ""), "SG.…"),
+      smtpBox,
+      h("div", { class: "wide" }, saveBtn(["EMAIL_PROVIDER", "MAIL_FROM", "MAIL_FROM_NAME", "RESEND_API_KEY", "SENDGRID_API_KEY",
+        "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS"], "Save email settings"))),
+    h("section", { class: "panel grid2" }, h("h3", { class: "wide" }, "Text messages (Twilio)"),
+      inp("TWILIO_ACCOUNT_SID", "Account SID" + (d.sms.account_sid ? " (" + d.sms.account_sid + ")" : ""), { class: "mono", placeholder: "AC…" }),
+      secret("TWILIO_AUTH_TOKEN", "Auth token", "from the Twilio console"),
+      inp("TWILIO_FROM", "Twilio phone number", { class: "mono", value: d.sms.from || "", placeholder: "+13105550100" }),
+      inp("TWILIO_MESSAGING_SERVICE_SID", "Messaging service SID (instead of a number)" + (d.sms.messaging_service_sid ? " (" + d.sms.messaging_service_sid + ")" : ""), { class: "mono", placeholder: "MG… (optional)" }),
+      h("p", { class: "small muted wide" }, "Who gets the texts is per agency, under Admin › Agency."),
+      h("div", { class: "wide" }, saveBtn(["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM", "TWILIO_MESSAGING_SERVICE_SID"], "Save Twilio settings"))),
+    h("section", { class: "panel grid2" }, h("h3", { class: "wide" }, "SNPP (Active911 paging)"),
+      inp("SNPP_HOST", "SNPP server", { class: "mono", value: d.snpp.host || "" }),
+      inp("SNPP_PORT", "Port", { value: d.snpp.port || "" }),
+      inp("SNPP_TIMEOUT_MS", "Timeout in milliseconds", { value: d.snpp.timeout_ms || "" }),
+      inp("SNPP_RELAY_URL", "Relay address (blank = connect directly)", { class: "mono", value: d.snpp.relay_url || "", placeholder: "https://…workers.dev" }),
+      secret("SNPP_RELAY_SECRET", "Relay secret" + (d.snpp.relay_secret ? " (" + d.snpp.relay_secret + ")" : ""), "32+ random characters"),
+      h("p", { class: "small muted wide" }, "After saving, use Check SNPP connection above. Clearing the relay address switches back to connecting directly."),
+      h("div", { class: "wide" }, saveBtn(["SNPP_HOST", "SNPP_PORT", "SNPP_TIMEOUT_MS", "SNPP_RELAY_URL", "SNPP_RELAY_SECRET"], "Save SNPP settings"))),
+    h("p", { class: "small muted" }, d.updated_at ? `Last changed ${when(d.updated_at)} by ${d.updated_by}.` : "Nothing saved here yet: the function secrets are in use."));
 }

@@ -55,31 +55,36 @@ async function pending() {
 }
 
 // ------------------------------------------------------------------ the popup
-async function showAlarm(items) {
-  const key = items.map((i) => i.kind + i.id).join(",");
+async function showAlarm(items, isTest = false) {
+  const key = isTest ? "test-" + Date.now() : items.map((i) => i.kind + i.id).join(",");
   if (open && open.dataset.key === key) return;
   closeAlarm(false);
   const soundOk = startSound();
   const d = h("dialog", { class: "alarm", "aria-labelledby": "alarm-h", "data-key": key });
-  const ack = h("button", { type: "button", class: "btn danger big" }, items.length > 1 ? `Acknowledge all ${items.length}` : "Acknowledge");
+  const ack = h("button", { type: "button", class: "btn danger big" }, isTest ? "Acknowledge (ends the test)" : items.length > 1 ? `Acknowledge all ${items.length}` : "Acknowledge");
   const enable = soundOk ? null : h("button", { type: "button", class: "btn small", onclick: () => { beep(); enable.remove(); } }, "Turn on the alarm sound");
   d.append(...[
     h("div", { class: "alarm-h" }, h("span", { class: "alarm-icon", "aria-hidden": "true" }, "!"),
-      h("h2", { id: "alarm-h" }, items.length > 1 ? `${items.length} of your alerts didn't go out` : "Your alert didn't go out")),
-    h("p", {}, "Some or all groups were NOT reached. Supervisors on the failure list have been told. Check the details and resend by another way if it's still needed."),
+      h("h2", { id: "alarm-h" }, isTest ? "TEST — the failure alarm looks and sounds like this" : items.length > 1 ? `${items.length} of your alerts didn't go out` : "Your alert didn't go out")),
+    isTest ? h("p", {}, "No alert has failed. When one of your alerts doesn't fully go out, this popup and sound stay until you acknowledge them.")
+      : h("p", {}, "Some or all groups were NOT reached. Supervisors on the failure list have been told. Check the details and resend by another way if it's still needed."),
     h("ul", { class: "alarm-list" }, items.map((i) => h("li", {},
       h("b", {}, i.title), " ", i.mode !== "live" ? h("span", { class: "tag mode-" + i.mode }, MODES[i.mode].label) : null,
       h("div", { class: "small muted" }, when(i.at)),
       i.lines.map((l) => h("div", { class: "small mono" }, l)),
-      i.kind === "send" ? h("a", { href: "#/history/" + i.id, onclick: () => closeAlarm(false) }, "Open details") : h("a", { href: "#/queue", onclick: () => closeAlarm(false) }, "Open the queue")))),
+      i.kind === "send" ? h("a", { href: "#/history/" + i.id, onclick: () => closeAlarm(false) }, "Open details")
+        : i.kind === "outbox" ? h("a", { href: "#/queue", onclick: () => closeAlarm(false) }, "Open the queue") : null))),
     enable,
     h("div", { class: "actions" }, ack)].filter(Boolean));
   d.addEventListener("cancel", (e) => e.preventDefault());   // Esc doesn't dismiss it
   ack.onclick = async () => {
     ack.disabled = true;
     try {
-      for (const i of items) await q(sb.rpc(i.kind === "send" ? "ack_send" : "ack_outbox", i.kind === "send" ? { p_send: i.id } : { p_id: i.id }));
-      closeAlarm(true);
+      for (const i of items) {
+        if (i.kind === "test") continue;
+        await q(sb.rpc(i.kind === "send" ? "ack_send" : "ack_outbox", i.kind === "send" ? { p_send: i.id } : { p_id: i.id }));
+      }
+      closeAlarm(!isTest);
     } catch (e) { ack.disabled = false; ack.textContent = "Couldn't save — try again"; }
   };
   document.body.append(d);
@@ -87,7 +92,7 @@ async function showAlarm(items) {
   open = d;
   document.title = "⚠ ALERT FAILED — Bellman";
   for (const i of items) {
-    if (shown.has(i.kind + i.id)) continue;
+    if (isTest || shown.has(i.kind + i.id)) continue;
     shown.add(i.kind + i.id);
     sb.rpc("log_event", { p_agency: state.cur.agency_id, p_action: "alarm.shown", p_summary: `Failure alarm shown for ${i.kind === "send" ? "alert" : "scheduled alert"} #${i.id}: ${i.title}`,
       p_detail: { kind: i.kind, id: i.id }, p_send: i.kind === "send" ? i.id : null }).then(() => {}, () => {});
@@ -121,3 +126,11 @@ export function startWatch() {
   window.addEventListener("keydown", unlock, { once: true });
 }
 export function stopWatch() { clearInterval(timer); closeAlarm(false); }
+
+/** The Delivery page's drill button: the real popup and sound, no failed alert behind it. */
+export function testAlarm() {
+  showAlarm([{ kind: "test", id: 0, at: new Date().toISOString(), mode: "live",
+    title: "EXAMPLE ALERT — failed", lines: ["EXAMPLE ALERT → Group A, Group B: Email failed: refused (503) | SNPP failed: timed out"] }], true);
+  sb.rpc("log_event", { p_agency: state.cur.agency_id, p_action: "alarm.test", p_summary: "Sounded the failure alarm as a test (Admin › Delivery)",
+    p_detail: {} }).then(() => {}, () => {});
+}

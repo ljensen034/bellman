@@ -17,7 +17,8 @@ const LABEL = {
   "session.signed_in": "Signed in", "session.mode_changed": "Mode switched",
   "users.invited": "Invited", "users.added": "Added to agency", "agency.created": "Agency created",
   "delivery.test_page": "Test page", "delivery.test_sms": "Test texts", "delivery.snpp_check": "SNPP check",
-  "settings.insert": "Added", "settings.update": "Changed", "settings.delete": "Removed",
+  "settings.insert": "Added", "settings.update": "Changed", "settings.delete": "Removed", "settings.delivery": "Delivery settings changed",
+  "alarm.test": "Failure alarm drill",
 };
 const PEOPLE_TABLES = ["memberships", "invites", "profiles"];
 

@@ -1,11 +1,13 @@
 // Platform admin: create agencies, turn them on/off, invite their first admin. Agency content
 // (templates, Pager IDs, history) stays private to each agency, even from the platform admin.
 import { sb, state, h, q, show, flash, guard, field, checkbox, ask, invoke, when, prefs, $ } from "./core.js";
+import { activityTable } from "./activitylog.js";
 
 export async function platformView() {
   if (!state.me.profile.platform_admin) return show(h("p", {}, "Platform admin only."));
-  const [agencies, members] = await Promise.all([q(sb.from("agencies").select("*").order("name")),
-    q(sb.from("memberships").select("agency_id, role, active, user_id"))]);
+  const [agencies, members, platformLog] = await Promise.all([q(sb.from("agencies").select("*").order("name")),
+    q(sb.from("memberships").select("agency_id, role, active, user_id")),
+    q(sb.from("audit").select("*").is("agency_id", null).order("id", { ascending: false }).limit(20)).catch(() => [])]);
   const count = (a, role) => members.filter((m) => m.agency_id === a && m.active && (!role || m.role === role)).length;
   const mine = new Set(state.me.memberships.map((m) => m.agency_id));
   const zones = Intl.supportedValuesOf ? Intl.supportedValuesOf("timeZone") : ["America/Los_Angeles"];
@@ -50,5 +52,8 @@ export async function platformView() {
             if (!(await ask({ title: a.active ? `Turn off ${a.name}?` : `Turn ${a.name} back on?`, ok: a.active ? "Turn off" : "Turn on", danger: a.active,
               body: [h("p", {}, a.active ? "Nobody in the agency can sign in to it or send alerts, and its scheduled alerts won't go out." : "")] }))) return;
             await guard(async () => { await q(sb.from("agencies").update({ active: !a.active }).eq("id", a.id)); platformView(); });
-          } }, a.active ? "Turn off" : "Turn on")))))))));
+          } }, a.active ? "Turn off" : "Turn on"))))))),
+    platformLog.length ? h("section", { class: "panel tablebox stack" }, h("h2", {}, "Platform changes"),
+      h("p", { class: "muted small" }, "Changes that aren't tied to one agency, like the delivery settings."),
+      activityTable(platformLog, { showSend: false })) : null));
 }
